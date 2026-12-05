@@ -9,7 +9,9 @@ const path = require('path');
 const crypto = require('crypto');
 const { ROOMS } = require('./data');
 
-const BLOCKING = ['pending', 'payment_submitted', 'confirmed', 'checked_in'];
+// A cancellation the guest has asked for keeps the rooms held until staff decide,
+// so the room cannot be sold twice in the meantime.
+const BLOCKING = ['pending', 'payment_submitted', 'confirmed', 'checked_in', 'cancel_requested'];
 
 function resolveDir() {
   if (process.env.DATA_DIR) return process.env.DATA_DIR;
