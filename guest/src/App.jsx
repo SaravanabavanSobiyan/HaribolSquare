@@ -365,7 +365,6 @@ function MenuCarousel({ onZoom }) {
           <div>
             <p className="menu-kicker">From our kitchen</p>
             <h2>Take a taste of Jaffna</h2>
-            <p className="muted">Explore our restaurant menu one page at a time. Swipe, use the arrows, or tap a page to read it up close.</p>
           </div>
           <span className="menu-total">{MENU.length} menu pages</span>
         </div>
