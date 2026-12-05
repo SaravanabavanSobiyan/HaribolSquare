@@ -53,10 +53,13 @@ function Login({ onLogin, canInstall, installApp }) {
   const [f, setF] = useState({ username: '', password: '' });
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
+  const [showPass, setShowPass] = useState(false);
   async function go(e) {
     e.preventDefault(); setErr(''); setBusy(true);
+    // Trim both fields: pasted credentials often carry a trailing space.
+    const body = { username: f.username.trim(), password: f.password.trim() };
     try {
-      const r = await fetch(API + '/api/admin/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(f) });
+      const r = await fetch(API + '/api/admin/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       const d = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(d.error || 'Could not sign in');
       onLogin(d.token);
@@ -70,7 +73,23 @@ function Login({ onLogin, canInstall, installApp }) {
         <img className="login-logo" src={BASE + 'logo.png'} alt="Haribol Square" />
         <p className="login-subtitle">Staff sign in</p>
         <input required placeholder="Username" autoComplete="username" value={f.username} onChange={(e) => setF({ ...f, username: e.target.value })} />
-        <input required type="password" placeholder="Password" autoComplete="current-password" value={f.password} onChange={(e) => setF({ ...f, password: e.target.value })} />
+        <div style={{ position: 'relative' }}>
+          <input
+            required
+            type={showPass ? 'text' : 'password'}
+            placeholder="Password"
+            autoComplete="current-password"
+            value={f.password}
+            onChange={(e) => setF({ ...f, password: e.target.value })}
+            style={{ paddingRight: 64 }}
+          />
+          <button
+            type="button"
+            onClick={() => setShowPass((v) => !v)}
+            aria-label={showPass ? 'Hide password' : 'Show password'}
+            style={{ position: 'absolute', right: 6, top: '50%', transform: 'translateY(-50%)', background: 'none', border: 0, padding: '4px 6px', fontSize: 12, fontWeight: 600, letterSpacing: '.02em', color: '#7a6a55', cursor: 'pointer' }}
+          >{showPass ? 'HIDE' : 'SHOW'}</button>
+        </div>
         {err && <p className="err" role="alert">{err}</p>}
         <button className="b red" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
         {canInstall && <button type="button" className="b install-btn" onClick={installApp}>Install staff app</button>}

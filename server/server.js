@@ -15,8 +15,9 @@ app.set('trust proxy', 1);
 app.use(cors());
 app.use(express.json({ limit: '200kb' }));
 
-const ADMIN_USER = process.env.ADMIN_USER || 'haribol';
-const ADMIN_PASS = process.env.ADMIN_PASS || 'Haribol@Square2026';
+// Trimmed so a trailing space/newline pasted into Settings cannot break sign-in.
+const ADMIN_USER = (process.env.ADMIN_USER || 'haribol').trim();
+const ADMIN_PASS = (process.env.ADMIN_PASS || 'Haribol@Square2026').trim();
 if (!process.env.ADMIN_PASS) console.warn('ADMIN_PASS is not set: using the documented default staff password. Set ADMIN_PASS in Settings for a real password.');
 const JWT_SECRET = process.env.JWT_SECRET || store.generatedSecret();
 const WHATSAPP_ACCESS_TOKEN = process.env.WHATSAPP_ACCESS_TOKEN || '';
@@ -146,9 +147,19 @@ async function notifyStaffOfBooking(booking) {
 
 // Login must stay available even before any data exists.
 app.post('/api/admin/login', (req, res) => {
-  const { username, password } = req.body || {};
-  if (username === ADMIN_USER && password === ADMIN_PASS && password)
+  const body = req.body || {};
+  // Credentials are commonly pasted with a trailing space or newline (and mobile
+  // keyboards/autofill add one), so compare trimmed values; usernames are also
+  // matched case-insensitively. The password itself stays case-sensitive.
+  const username = typeof body.username === 'string' ? body.username.trim() : '';
+  const password = typeof body.password === 'string' ? body.password.trim() : '';
+  if (!username || !password)
+    return res.status(401).json({ error: 'Enter your staff username and password.' });
+  const userOk = username.toLowerCase() === ADMIN_USER.toLowerCase();
+  if (userOk && password === ADMIN_PASS)
     return res.json({ token: jwt.sign({ role: 'admin' }, JWT_SECRET, { expiresIn: '12h' }) });
+  // Username only, never the password, so a rejected attempt can be diagnosed from logs.
+  console.warn(`Staff sign-in rejected: ${userOk ? 'password mismatch' : `unknown username "${username.slice(0, 40)}"`}`);
   res.status(401).json({ error: 'Wrong username or password' });
 });
 
