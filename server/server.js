@@ -1,25 +1,23 @@
 require('dotenv').config();
+const path = require('path');
 const express = require('express');
 const cors = require('cors');
-const mongoose = require('mongoose');
 const jwt = require('jsonwebtoken');
 const webpush = require('web-push');
-const { MongoMemoryServer } = require('mongodb-memory-server');
-const { Room, Booking, AdvancePeriod, StaffPushSubscription } = require('./models');
+const store = require('./store');
 const { ROOMS, BUNGALOWS, NOTES, HOTEL } = require('./data');
 
+store.load();
+
 const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
 app.use(cors());
 app.use(express.json({ limit: '200kb' }));
 
-const production = process.env.NODE_ENV === 'production' || !!process.env.VERCEL;
-const missingConfig = ['MONGODB_URI', 'ADMIN_USER', 'ADMIN_PASS', 'JWT_SECRET'].filter((key) => !process.env[key]);
-if (production && missingConfig.length) {
-  throw new Error(`Missing required production environment variables: ${missingConfig.join(', ')}`);
-}
 const ADMIN_USER = process.env.ADMIN_USER || 'haribol';
-const ADMIN_PASS = process.env.ADMIN_PASS || 'change-this-password';
-const JWT_SECRET = process.env.JWT_SECRET || 'local-development-only-change-this-secret';
+const ADMIN_PASS = process.env.ADMIN_PASS || store.generatedAdminPassword();
+const JWT_SECRET = process.env.JWT_SECRET || store.generatedSecret();
 const WHATSAPP_ACCESS_TOKEN = process.env.WHATSAPP_ACCESS_TOKEN || '';
 const WHATSAPP_PHONE_NUMBER_ID = process.env.WHATSAPP_PHONE_NUMBER_ID || '';
 const WHATSAPP_ALERT_TO = String(process.env.WHATSAPP_ALERT_TO || '').replace(/\D/g, '');
@@ -33,39 +31,7 @@ const VAPID_SUBJECT = process.env.VAPID_SUBJECT || '';
 const pushConfigured = Boolean(VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY && VAPID_SUBJECT);
 if (pushConfigured) webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
 
-// Login must remain available even if the database is not configured yet.
-app.post('/api/admin/login', (req, res) => {
-  const { username, password } = req.body || {};
-  if (username === ADMIN_USER && password === ADMIN_PASS && password)
-    return res.json({ token: jwt.sign({ role: 'admin' }, JWT_SECRET, { expiresIn: '12h' }) });
-  res.status(401).json({ error: 'Wrong username or password' });
-});
-
-// ---------- DB (serverless-friendly, auto-seeds rooms on first run) ----------
-let conn;
-let memoryServerPromise;
-function db() {
-  if (!conn) {
-    conn = (async () => {
-      let uri = process.env.MONGODB_URI;
-      if (!uri) {
-        if (production) throw new Error('MONGODB_URI is required in production');
-        const memoryServer = await (memoryServerPromise ||= MongoMemoryServer.create());
-        uri = memoryServer.getUri();
-        console.log('Using in-memory MongoDB for local development');
-      }
-      await mongoose.connect(uri);
-      if (!(await Room.countDocuments())) await Room.insertMany(ROOMS);
-    })().catch((e) => { conn = null; throw e; });
-  }
-  return conn;
-}
-app.use(async (req, res, next) => {
-  try { await db(); next(); } catch (e) { conn = null; console.error(e); res.status(500).json({ error: 'Database unavailable' }); }
-});
-
 // ---------- helpers ----------
-const BLOCKING = ['pending', 'payment_submitted', 'confirmed', 'checked_in'];
 const HOT_WATER_PER_DAY = 500; // Note 3
 const today = () => new Date(Date.now() + 5.5 * 3600e3).toISOString().slice(0, 10); // Sri Lanka date
 const addDays = (d, n) => new Date(Date.parse(d) + n * 864e5).toISOString().slice(0, 10);
@@ -73,7 +39,8 @@ const nightsBetween = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 864
 const fail = (code, error) => Object.assign(new Error(error), { code });
 const wrap = (fn) => (req, res) => fn(req, res).catch((e) => {
   if (e.code && e.code < 600) return res.status(e.code).json({ error: e.message });
-  console.error(e); res.status(500).json({ error: 'Server error' });
+  console.error(e);
+  res.status(500).json({ error: 'Server error' });
 });
 
 function checkDates(ci, co) {
@@ -83,18 +50,11 @@ function checkDates(ci, co) {
   if (co <= ci) throw fail(400, 'Check-out must be after check-in');
   if (co > addDays(today(), 92)) throw fail(400, 'Booking is open for the next 3 months only');
 }
-async function busyRooms(ci, co) {
-  const bs = await Booking.find({ status: { $in: BLOCKING }, checkIn: { $lt: co }, checkOut: { $gt: ci } }).select('roomNos');
-  return new Set(bs.flatMap((b) => b.roomNos));
-}
-function advancePeriodsFor(ci, co) {
-  return AdvancePeriod.find({ start: { $lt: co }, end: { $gte: ci } }).sort('start').lean();
-}
 const priceKey = (type, ac) => (type === 'family' ? 'family' : 'single') + (ac ? 'AC' : 'NonAC');
-const publicBooking = (b) => {
-  const o = b.toObject ? b.toObject() : b;
-  delete o.staffNote; delete o.__v;
-  return o;
+const publicBooking = (booking) => {
+  const out = { ...booking };
+  delete out.staffNote;
+  return out;
 };
 
 function bookingStayText(booking) {
@@ -144,7 +104,7 @@ async function sendWhatsAppBookingAlert(booking) {
 }
 
 async function sendStaffPushAlert(booking) {
-  const subscriptions = await StaffPushSubscription.find().lean();
+  const subscriptions = store.listPushSubscriptions();
   if (!subscriptions.length) {
     console.warn(`Staff push alert not sent for ${booking.ref}: no staff phones are subscribed.`);
     return;
@@ -153,7 +113,7 @@ async function sendStaffPushAlert(booking) {
     title: 'New booking request',
     body: `${booking.ref} · ${bookingStayText(booking)} · ${booking.checkIn} · Rs ${Number(booking.total).toLocaleString('en-LK')}`,
     tag: `booking-${booking.ref}`,
-    url: '/',
+    url: '/admin/',
   });
   const results = await Promise.allSettled(subscriptions.map((subscription) => webpush.sendNotification({
     endpoint: subscription.endpoint,
@@ -164,7 +124,7 @@ async function sendStaffPushAlert(booking) {
     const result = results[index];
     if (result.status === 'fulfilled') continue;
     if ([404, 410].includes(result.reason.statusCode)) {
-      await StaffPushSubscription.deleteOne({ endpoint: subscriptions[index].endpoint });
+      store.removePushSubscription(subscriptions[index].endpoint);
     } else {
       console.error(`Staff push alert failed for ${booking.ref}:`, result.reason);
     }
@@ -183,7 +143,17 @@ async function notifyStaffOfBooking(booking) {
   }));
 }
 
+// Login must stay available even before any data exists.
+app.post('/api/admin/login', (req, res) => {
+  const { username, password } = req.body || {};
+  if (username === ADMIN_USER && password === ADMIN_PASS && password)
+    return res.json({ token: jwt.sign({ role: 'admin' }, JWT_SECRET, { expiresIn: '12h' }) });
+  res.status(401).json({ error: 'Wrong username or password' });
+});
+
 // ---------- public API ----------
+app.get('/api/health', (req, res) => res.json({ ok: true, service: 'Haribol Square', dataFile: store.dataFile }));
+
 app.get('/api/info', (req, res) => res.json({
   hotel: HOTEL, notes: NOTES, bungalows: BUNGALOWS,
   advancePercent: Number(process.env.ADVANCE_PERCENT || 50),
@@ -193,12 +163,10 @@ app.get('/api/info', (req, res) => res.json({
 app.get('/api/availability', wrap(async (req, res) => {
   const { checkIn, checkOut } = req.query;
   checkDates(checkIn, checkOut);
-  const [rooms, busy, advancePeriods] = await Promise.all([
-    Room.find().sort('roomNo').lean(),
-    busyRooms(checkIn, checkOut),
-    advancePeriodsFor(checkIn, checkOut),
-  ]);
-  const out = rooms.map(({ housekeeping, _id, __v, ...r }) => ({ ...r, available: !busy.has(r.roomNo) && housekeeping !== 'maintenance' }));
+  const rooms = store.listRooms();
+  const busy = store.busyRoomNos(checkIn, checkOut);
+  const advancePeriods = store.advancePeriodsBetween(checkIn, checkOut);
+  const out = rooms.map(({ housekeeping, _id, ...r }) => ({ ...r, available: !busy.has(r.roomNo) && housekeeping !== 'maintenance' }));
   const bungalows = BUNGALOWS.map((b) => ({ ...b, available: b.rooms.every((n) => out.find((r) => r.roomNo === n)?.available) }));
   res.json({
     rooms: out, bungalows, nights: nightsBetween(checkIn, checkOut),
@@ -217,30 +185,33 @@ app.post('/api/bookings', wrap(async (req, res) => {
   checkDates(b.checkIn, b.checkOut);
   const nights = nightsBetween(b.checkIn, b.checkOut);
 
-  let roomNos = [], items = [], bungalow, perNight = 0;
+  let roomNos = [];
+  const items = [];
+  let bungalow;
+  let perNight = 0;
   if (b.bungalow?.code) {
     const bg = BUNGALOWS.find((x) => x.code === b.bungalow.code);
     if (!bg) throw fail(400, 'Unknown bungalow');
     const ac = !!b.bungalow.ac;
-    roomNos = bg.rooms; perNight = ac ? bg.ac : bg.nonAc;
+    roomNos = bg.rooms;
+    perNight = ac ? bg.ac : bg.nonAc;
     bungalow = { code: bg.code, ac, price: perNight };
   } else {
     if (!Array.isArray(b.items) || !b.items.length) throw fail(400, 'Please select at least one room');
-    const rooms = await Room.find({ roomNo: { $in: b.items.map((i) => i.roomNo) } });
+    const rooms = store.roomsFor(b.items.map((i) => i.roomNo));
     for (const it of b.items) {
       const room = rooms.find((r) => r.roomNo === it.roomNo);
       const price = room?.prices?.[priceKey(it.type, it.ac)];
       if (!room || !price) throw fail(400, `Room ${it.roomNo} option is not available`);
       if (roomNos.includes(it.roomNo)) throw fail(400, `Room ${it.roomNo} selected twice`);
-      roomNos.push(it.roomNo); perNight += price;
+      roomNos.push(it.roomNo);
+      perNight += price;
       items.push({ roomNo: it.roomNo, type: it.type === 'family' ? 'family' : 'single', ac: !!it.ac, price });
     }
   }
-  const [busy, advancePeriods] = await Promise.all([
-    busyRooms(b.checkIn, b.checkOut),
-    advancePeriodsFor(b.checkIn, b.checkOut),
-  ]);
-  const blocked = (await Room.find({ roomNo: { $in: roomNos }, housekeeping: 'maintenance' })).map((r) => r.roomNo);
+  const busy = store.busyRoomNos(b.checkIn, b.checkOut);
+  const advancePeriods = store.advancePeriodsBetween(b.checkIn, b.checkOut);
+  const blocked = store.roomsFor(roomNos).filter((r) => r.housekeeping === 'maintenance').map((r) => r.roomNo);
   const taken = roomNos.filter((n) => busy.has(n) || blocked.includes(n));
   if (taken.length) throw fail(409, `Sorry, room ${taken.join(', ')} was just booked for these dates. Please choose again.`);
 
@@ -249,7 +220,7 @@ app.post('/api/bookings', wrap(async (req, res) => {
   const pct = Number(process.env.ADVANCE_PERCENT || 50);
   const advance = Math.ceil((total * pct) / 100 / 100) * 100;
   const ref = 'HB-' + Math.random().toString(36).slice(2, 8).toUpperCase();
-  const doc = await Booking.create({
+  const doc = store.createBooking({
     ref, name: b.name.trim(), phone: b.phone.trim(), email: (b.email || '').trim(), address: b.address.trim(),
     checkIn: b.checkIn, checkOut: b.checkOut, checkInTime: b.checkInTime, checkOutTime: b.checkOutTime,
     people, hotWater, notes: String(b.notes || '').slice(0, 500), roomNos, items, bungalow, nights, total, advance,
@@ -260,28 +231,30 @@ app.post('/api/bookings', wrap(async (req, res) => {
 }));
 
 const digits = (s) => String(s || '').replace(/\D/g, '');
-async function findOwn(ref, phone) {
-  const b = await Booking.findOne({ ref: String(ref || '').toUpperCase().trim() });
-  if (!b || digits(b.phone).slice(-9) !== digits(phone).slice(-9) || digits(phone).length < 7) throw fail(404, 'No booking found for that reference and phone number');
-  return b;
+function findOwn(ref, phone) {
+  const booking = store.findBookingByRef(ref);
+  if (!booking || digits(booking.phone).slice(-9) !== digits(phone).slice(-9) || digits(phone).length < 7)
+    throw fail(404, 'No booking found for that reference and phone number');
+  return booking;
 }
-app.get('/api/bookings/lookup', wrap(async (req, res) => res.json(publicBooking(await findOwn(req.query.ref, req.query.phone)))));
+app.get('/api/bookings/lookup', wrap(async (req, res) => res.json(publicBooking(findOwn(req.query.ref, req.query.phone)))));
 app.post('/api/bookings/:ref/payment', wrap(async (req, res) => {
-  const b = await findOwn(req.params.ref, req.body.phone);
-  if (!['pending', 'payment_submitted'].includes(b.status)) throw fail(400, 'This booking is not waiting for payment');
+  const booking = findOwn(req.params.ref, req.body.phone);
+  if (!['pending', 'payment_submitted'].includes(booking.status)) throw fail(400, 'This booking is not waiting for payment');
   const amount = Number(req.body.amount);
   if (!String(req.body.reference || '').trim() || !(amount > 0)) throw fail(400, 'Enter the payment reference and amount');
-  if (b.advanceRequired && amount < b.advance) throw fail(400, `The required advance is Rs ${b.advance}`);
-  b.payment = { reference: String(req.body.reference).trim().slice(0, 100), amount, at: new Date() };
-  b.status = 'payment_submitted';
-  await b.save();
-  res.json(publicBooking(b));
+  if (booking.advanceRequired && amount < booking.advance) throw fail(400, `The required advance is Rs ${booking.advance}`);
+  booking.payment = { reference: String(req.body.reference).trim().slice(0, 100), amount, at: new Date().toISOString() };
+  booking.status = 'payment_submitted';
+  store.touchBooking(booking);
+  res.json(publicBooking(booking));
 }));
 
 // ---------- AI assistant ----------
-async function knowledge() {
-  const from = today(), to = addDays(from, 92);
-  const bs = await Booking.find({ status: { $in: BLOCKING }, checkOut: { $gt: from }, checkIn: { $lt: to } }).select('roomNos checkIn checkOut');
+function knowledge() {
+  const from = today();
+  const to = addDays(from, 92);
+  const bs = store.listBookings().filter((b) => store.BLOCKING.includes(b.status) && b.checkOut > from && b.checkIn < to);
   const rooms = ROOMS.map((r) => `Room ${r.roomNo} (${r.bungalow || 'no bungalow'}): ${r.beds} Prices per night - Single Non A/C ${r.prices.singleNonAC}, Family Non A/C ${r.prices.familyNonAC}, Single A/C ${r.prices.singleAC ?? 'n/a'}, Family A/C ${r.prices.familyAC ?? 'n/a'}`).join('\n');
   const bung = BUNGALOWS.map((b) => `${b.code}: rooms ${b.rooms.join(',')}; Non A/C ${b.nonAc}, A/C ${b.ac} ${b.acNote}`).join('\n');
   const booked = bs.map((b) => `Rooms ${b.roomNos.join(',')} booked ${b.checkIn} to ${b.checkOut}`).join('\n') || 'No bookings yet.';
@@ -317,7 +290,7 @@ app.post('/api/chat', wrap(async (req, res) => {
       const r = await fetch('https://api.anthropic.com/v1/messages', {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-api-key': process.env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' },
-        body: JSON.stringify({ model: process.env.CLAUDE_MODEL || 'claude-sonnet-4-6', max_tokens: 500, system: await knowledge(), messages: msgs }),
+        body: JSON.stringify({ model: process.env.CLAUDE_MODEL || 'claude-sonnet-4-6', max_tokens: 500, system: knowledge(), messages: msgs }),
       });
       const d = await r.json();
       const text = d.content?.map((c) => c.text || '').join('').trim();
@@ -346,107 +319,136 @@ app.post('/api/admin/notifications/subscribe', auth, wrap(async (req, res) => {
   const keyAuth = String(subscription.keys?.auth || '');
   if (!endpoint.startsWith('https://') || endpoint.length > 2048 || !p256dh || p256dh.length > 256 || !keyAuth || keyAuth.length > 256)
     throw fail(400, 'Invalid phone notification subscription');
-  await StaffPushSubscription.updateOne({ endpoint }, {
-    $set: {
-      endpoint,
-      expirationTime: Number.isFinite(subscription.expirationTime) ? subscription.expirationTime : null,
-      keys: { p256dh, auth: keyAuth },
-    },
-  }, { upsert: true });
+  store.upsertPushSubscription({
+    endpoint,
+    expirationTime: Number.isFinite(subscription.expirationTime) ? subscription.expirationTime : null,
+    keys: { p256dh, auth: keyAuth },
+  });
   res.status(201).json({ ok: true });
 }));
 app.delete('/api/admin/notifications/subscribe', auth, wrap(async (req, res) => {
   const endpoint = String(req.body?.endpoint || '');
   if (!endpoint.startsWith('https://') || endpoint.length > 2048) throw fail(400, 'Invalid phone notification subscription');
-  await StaffPushSubscription.deleteOne({ endpoint });
+  store.removePushSubscription(endpoint);
   res.json({ ok: true });
 }));
 
-app.get('/api/admin/advance-dates', auth, wrap(async (req, res) => {
-  res.json(await AdvancePeriod.find().sort('start').lean());
-}));
+app.get('/api/admin/advance-dates', auth, wrap(async (req, res) => res.json(store.listAdvancePeriods())));
 app.post('/api/admin/advance-dates', auth, wrap(async (req, res) => {
   const { start, end } = req.body || {};
   const isDate = (d) => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d) && Number.isFinite(Date.parse(d)) && new Date(`${d}T00:00:00.000Z`).toISOString().slice(0, 10) === d;
   if (!isDate(start) || !isDate(end) || start < today() || end < start || end > addDays(today(), 92))
     throw fail(400, 'Choose a valid future date range within the next 3 months');
-  const overlap = await AdvancePeriod.findOne({ start: { $lte: end }, end: { $gte: start } });
+  const overlap = store.listAdvancePeriods().find((period) => period.start <= end && period.end >= start);
   if (overlap) throw fail(409, 'This range overlaps an existing advance-required period');
-  res.status(201).json(await AdvancePeriod.create({ start, end }));
+  res.status(201).json(store.createAdvancePeriod(start, end));
 }));
 app.delete('/api/admin/advance-dates/:id', auth, wrap(async (req, res) => {
-  if (!mongoose.isValidObjectId(req.params.id)) throw fail(400, 'Invalid date range');
-  const period = await AdvancePeriod.findByIdAndDelete(req.params.id);
+  const period = store.removeAdvancePeriod(req.params.id);
   if (!period) throw fail(404, 'Date range not found');
   res.json({ ok: true });
 }));
 
 app.get('/api/admin/summary', auth, wrap(async (req, res) => {
   const t = today();
-  const [arrivals, departures, inHouse, toApprove, dirty] = await Promise.all([
-    Booking.countDocuments({ status: 'confirmed', checkIn: t }),
-    Booking.countDocuments({ status: 'checked_in', checkOut: { $lte: t } }),
-    Booking.countDocuments({ status: 'checked_in' }),
-    Booking.countDocuments({ status: { $in: ['pending', 'payment_submitted'] } }),
-    Room.countDocuments({ housekeeping: 'dirty' }),
-  ]);
-  res.json({ today: t, arrivals, departures, inHouse, toApprove, dirty });
+  const bookings = store.listBookings();
+  const count = (fn) => bookings.filter(fn).length;
+  res.json({
+    today: t,
+    arrivals: count((b) => b.status === 'confirmed' && b.checkIn === t),
+    departures: count((b) => b.status === 'checked_in' && b.checkOut <= t),
+    inHouse: count((b) => b.status === 'checked_in'),
+    toApprove: count((b) => ['pending', 'payment_submitted'].includes(b.status)),
+    dirty: store.listRooms().filter((r) => r.housekeeping === 'dirty').length,
+  });
 }));
 
 app.get('/api/admin/bookings', auth, wrap(async (req, res) => {
-  const q = {};
   const { filter } = req.query;
   const t = today();
-  if (filter === 'approve') q.status = { $in: ['pending', 'payment_submitted'] };
-  else if (filter === 'arrivals') Object.assign(q, { status: 'confirmed', checkIn: { $lte: t } });
-  else if (filter === 'inhouse') q.status = 'checked_in';
-  else if (filter === 'upcoming') q.status = 'confirmed';
-  else if (filter === 'past') q.status = { $in: ['checked_out', 'rejected', 'cancelled'] };
-  res.json(await Booking.find(q).sort(filter === 'past' ? '-updatedAt' : 'checkIn createdAt').limit(200));
+  const bookings = store.listBookings();
+  let list;
+  if (filter === 'approve') list = bookings.filter((b) => ['pending', 'payment_submitted'].includes(b.status));
+  else if (filter === 'arrivals') list = bookings.filter((b) => b.status === 'confirmed' && b.checkIn <= t);
+  else if (filter === 'inhouse') list = bookings.filter((b) => b.status === 'checked_in');
+  else if (filter === 'upcoming') list = bookings.filter((b) => b.status === 'confirmed');
+  else if (filter === 'past') list = bookings.filter((b) => ['checked_out', 'rejected', 'cancelled'].includes(b.status));
+  else list = bookings;
+  const key = (b) => (filter === 'past' ? b.updatedAt || '' : `${b.checkIn || ''}|${b.createdAt || ''}`);
+  list = [...list].sort((a, b) => (filter === 'past' ? (key(a) < key(b) ? 1 : -1) : (key(a) < key(b) ? -1 : 1)));
+  res.json(list.slice(0, 200));
 }));
 
 app.patch('/api/admin/bookings/:id', auth, wrap(async (req, res) => {
-  const b = await Booking.findById(req.params.id);
-  if (!b) throw fail(404, 'Booking not found');
-  const { action, paidAmount, staffNote } = req.body;
-  if (typeof staffNote === 'string') b.staffNote = staffNote.slice(0, 500);
-  const need = (...s) => { if (!s.includes(b.status)) throw fail(400, `Not allowed while status is "${b.status}"`); };
+  const booking = store.findBookingById(req.params.id);
+  if (!booking) throw fail(404, 'Booking not found');
+  const { action, paidAmount, staffNote } = req.body || {};
+  if (typeof staffNote === 'string') booking.staffNote = staffNote.slice(0, 500);
+  const need = (...s) => { if (!s.includes(booking.status)) throw fail(400, `Not allowed while status is "${booking.status}"`); };
   if (action === 'confirm') {
     need('pending', 'payment_submitted');
-    const confirmedPaid = Number(paidAmount ?? b.payment?.amount ?? 0);
-    if (b.advanceRequired && (!b.payment?.reference || Number(b.payment.amount) < b.advance || confirmedPaid < b.advance))
-      throw fail(400, `A verified advance of at least Rs ${b.advance} is required before confirmation`);
-    const busy = await Booking.find({ _id: { $ne: b._id }, status: { $in: ['confirmed', 'checked_in'] }, roomNos: { $in: b.roomNos }, checkIn: { $lt: b.checkOut }, checkOut: { $gt: b.checkIn } });
-    if (busy.length) throw fail(409, 'These rooms overlap another confirmed booking');
-    b.status = 'confirmed';
-    b.paidAmount = confirmedPaid;
-  } else if (action === 'reject') { need('pending', 'payment_submitted'); b.status = 'rejected'; }
-  else if (action === 'cancel') { need('pending', 'payment_submitted', 'confirmed'); b.status = 'cancelled'; }
+    const confirmedPaid = Number(paidAmount ?? booking.payment?.amount ?? 0);
+    if (booking.advanceRequired && (!booking.payment?.reference || Number(booking.payment.amount) < booking.advance || confirmedPaid < booking.advance))
+      throw fail(400, `A verified advance of at least Rs ${booking.advance} is required before confirmation`);
+    const busy = store.listBookings().find((other) => other._id !== booking._id
+      && ['confirmed', 'checked_in'].includes(other.status)
+      && other.roomNos.some((roomNo) => booking.roomNos.includes(roomNo))
+      && other.checkIn < booking.checkOut && other.checkOut > booking.checkIn);
+    if (busy) throw fail(409, 'These rooms overlap another confirmed booking');
+    booking.status = 'confirmed';
+    booking.paidAmount = confirmedPaid;
+  } else if (action === 'reject') { need('pending', 'payment_submitted'); booking.status = 'rejected'; }
+  else if (action === 'cancel') { need('pending', 'payment_submitted', 'confirmed'); booking.status = 'cancelled'; }
   else if (action === 'checkin') {
     need('confirmed');
-    const notReady = await Room.find({ roomNo: { $in: b.roomNos }, housekeeping: { $ne: 'ready' } });
+    const notReady = store.roomsFor(booking.roomNos).filter((r) => r.housekeeping !== 'ready');
     if (notReady.length) throw fail(400, `Room ${notReady.map((r) => r.roomNo).join(', ')} is not ready yet (cleaning/maintenance)`);
-    b.status = 'checked_in'; b.checkedInAt = new Date();
+    booking.status = 'checked_in';
+    booking.checkedInAt = new Date().toISOString();
   } else if (action === 'checkout') {
     need('checked_in');
-    b.status = 'checked_out'; b.checkedOutAt = new Date();
-    await Room.updateMany({ roomNo: { $in: b.roomNos } }, { housekeeping: 'dirty' });
-  } else if (action === 'payment') { b.paidAmount = Number(paidAmount) || 0; }
+    booking.status = 'checked_out';
+    booking.checkedOutAt = new Date().toISOString();
+    store.setRoomsStatus(booking.roomNos, 'dirty');
+  } else if (action === 'payment') { booking.paidAmount = Number(paidAmount) || 0; }
   else if (action) throw fail(400, 'Unknown action');
-  await b.save();
-  res.json(b);
+  store.touchBooking(booking);
+  res.json(booking);
 }));
 
 app.get('/api/admin/rooms', auth, wrap(async (req, res) => {
-  const [rooms, occ] = await Promise.all([Room.find().sort('roomNo').lean(), Booking.find({ status: 'checked_in' }).select('ref name roomNos checkOut')]);
-  res.json(rooms.map((r) => ({ ...r, occupant: occ.find((b) => b.roomNos.includes(r.roomNo)) || null })));
+  const inHouse = store.listBookings().filter((b) => b.status === 'checked_in');
+  res.json(store.listRooms().map((room) => ({
+    ...room,
+    occupant: inHouse.find((b) => b.roomNos.includes(room.roomNo)) || null,
+  })));
 }));
 app.patch('/api/admin/rooms/:roomNo', auth, wrap(async (req, res) => {
   if (!['ready', 'dirty', 'maintenance'].includes(req.body.housekeeping)) throw fail(400, 'Invalid status');
-  const r = await Room.findOneAndUpdate({ roomNo: req.params.roomNo }, { housekeeping: req.body.housekeeping }, { new: true });
-  res.json(r);
+  const room = store.setRoomStatus(req.params.roomNo, req.body.housekeeping);
+  if (!room) throw fail(404, 'Room not found');
+  res.json(room);
 }));
 
-app.get('/', (req, res) => res.json({ ok: true, service: 'Haribol Square API' }));
+// ---------- static sites: guest at /, staff app at /admin ----------
+const PUBLIC = path.join(__dirname, 'public');
+const adminIndex = path.join(PUBLIC, 'admin', 'index.html');
+const guestIndex = path.join(PUBLIC, 'index.html');
+
+app.use('/admin', express.static(path.join(PUBLIC, 'admin'), { index: false, maxAge: '1h' }));
+app.use(express.static(PUBLIC, { index: false, maxAge: '1h' }));
+app.get('/admin', (req, res) => res.sendFile(adminIndex));
+app.get(/^\/admin\/.+/, (req, res) => res.sendFile(adminIndex));
+app.use((req, res) => {
+  if (req.path.startsWith('/api/')) return res.status(404).json({ error: 'Not found' });
+  if (req.method !== 'GET' && req.method !== 'HEAD') return res.status(405).json({ error: 'Method not allowed' });
+  res.sendFile(guestIndex);
+});
+
+const port = Number(process.env.PORT) || 5000;
+app.listen(port, '0.0.0.0', () => {
+  console.log(`Haribol Square on http://0.0.0.0:${port}`);
+  console.log(`Data file: ${store.dataFile}`);
+});
+
 module.exports = app;
-if (!process.env.VERCEL) app.listen(process.env.PORT || 5000, () => console.log('API on :' + (process.env.PORT || 5000)));
