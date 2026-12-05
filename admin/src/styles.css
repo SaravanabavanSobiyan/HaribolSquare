@@ -118,3 +118,4 @@ body{background:radial-gradient(ellipse at 92% 0%,rgba(223,187,112,.13),transpar
 .new-booking-alert span{display:block;margin-top:3px;font-size:.85rem;color:#4a4a4a}
 .new-booking-alert a.b{text-decoration:none}
 @media(max-width:600px){.notif-actions{justify-content:stretch}.notif-actions .b{flex:1 1 100%}}
+.pill.cancel_requested{background:#ffe6cc;color:#8a4a00}
