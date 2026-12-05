@@ -271,6 +271,33 @@ function findOwn(ref, phone) {
   return booking;
 }
 app.get('/api/bookings/lookup', wrap(async (req, res) => res.json(publicBooking(findOwn(req.query.ref, req.query.phone)))));
+
+// Real-world lookup: a guest often has no reference and may be on a different
+// phone or browser than the one they booked with, so they can find every booking
+// made with their phone number. Only the last 9 digits are compared, so
+// 0771234567, 077 123 4567 and +94 77 123 4567 all match.
+const lookupHits = new Map();
+function throttleLookup(ip) {
+  const now = Date.now();
+  const hits = (lookupHits.get(ip) || []).filter((t) => now - t < 10 * 60 * 1000);
+  if (hits.length >= 40) throw fail(429, 'Too many lookups from this connection. Please wait a few minutes or call us.');
+  hits.push(now);
+  lookupHits.set(ip, hits);
+  if (lookupHits.size > 5000) lookupHits.clear();
+}
+app.get('/api/bookings/find', wrap(async (req, res) => {
+  const phone = digits(req.query.phone);
+  if (phone.length < 7) throw fail(400, 'Enter the phone number you booked with, e.g. 0771234567');
+  throttleLookup(req.ip || 'unknown');
+  const tail = phone.slice(-9);
+  const ref = String(req.query.ref || '').trim().toUpperCase();
+  const found = store.listBookings()
+    .filter((b) => digits(b.phone).slice(-9) === tail && (!ref || String(b.ref).toUpperCase() === ref))
+    .sort((a, b) => String(b.createdAt || b.checkIn || '').localeCompare(String(a.createdAt || a.checkIn || '')))
+    .slice(0, 20)
+    .map(publicBooking);
+  res.json({ bookings: found });
+}));
 app.post('/api/bookings/:ref/payment', wrap(async (req, res) => {
   const booking = findOwn(req.params.ref, req.body.phone);
   if (!['pending', 'payment_submitted'].includes(booking.status)) throw fail(400, 'This booking is not waiting for payment');
