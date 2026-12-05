@@ -26,7 +26,7 @@ function resolveDir() {
 
 const dataDir = resolveDir();
 const dataFile = path.join(dataDir, 'haribol.json');
-const state = { rooms: [], bookings: [], advancePeriods: [], pushSubscriptions: [], meta: {} };
+const state = { rooms: [], bookings: [], walkins: [], advancePeriods: [], pushSubscriptions: [], meta: {} };
 let loaded = false;
 
 const newId = () => crypto.randomBytes(12).toString('hex');
@@ -54,6 +54,7 @@ function load() {
   if (stored && Array.isArray(stored.rooms) && stored.rooms.length) {
     state.rooms = stored.rooms;
     state.bookings = Array.isArray(stored.bookings) ? stored.bookings : [];
+    state.walkins = Array.isArray(stored.walkins) ? stored.walkins : [];
     state.advancePeriods = Array.isArray(stored.advancePeriods) ? stored.advancePeriods : [];
     state.pushSubscriptions = Array.isArray(stored.pushSubscriptions) ? stored.pushSubscriptions : [];
     state.meta = stored.meta && typeof stored.meta === 'object' ? stored.meta : {};
@@ -107,6 +108,14 @@ function busyRoomNos(checkIn, checkOut) {
       for (const roomNo of booking.roomNos) busy.add(roomNo);
     }
   }
+  // Walk-in guests pay at the desk and never make a booking, so staff mark the room
+  // taken instead. Those stays hold the room exactly like a confirmed booking.
+  for (const walkin of state.walkins) {
+    if (walkin.status !== 'active') continue;
+    if (walkin.checkIn < checkOut && walkin.checkOut > checkIn) {
+      for (const roomNo of walkin.roomNos) busy.add(roomNo);
+    }
+  }
   return busy;
 }
 
@@ -131,6 +140,39 @@ function touchBooking(booking) {
   booking.updatedAt = new Date().toISOString();
   save();
   return booking;
+}
+
+const listWalkins = () => [...state.walkins];
+const activeWalkins = () => state.walkins.filter((walkin) => walkin.status === 'active');
+function walkinsBetween(checkIn, checkOut) {
+  return activeWalkins().filter((walkin) => walkin.checkIn < checkOut && walkin.checkOut > checkIn);
+}
+const findWalkinById = (id) => state.walkins.find((walkin) => walkin._id === id) || null;
+
+function createWalkin(fields) {
+  const now = new Date().toISOString();
+  const walkin = { _id: newId(), status: 'active', guestName: '', phone: '', note: '', ...fields, createdAt: now, updatedAt: now };
+  state.walkins.push(walkin);
+  save();
+  return walkin;
+}
+
+function endWalkin(id) {
+  const walkin = findWalkinById(id);
+  if (!walkin) return null;
+  walkin.status = 'ended';
+  walkin.endedAt = new Date().toISOString();
+  walkin.updatedAt = walkin.endedAt;
+  save();
+  return walkin;
+}
+
+// The walk-in stay covering a room right now, for the staff room board.
+function walkinForRoom(roomNo, date) {
+  const stays = activeWalkins().filter((walkin) => walkin.roomNos.includes(roomNo));
+  return stays.find((walkin) => walkin.checkIn <= date && walkin.checkOut > date)
+    || [...stays].sort((a, b) => (a.checkIn < b.checkIn ? -1 : 1))[0]
+    || null;
 }
 
 function setRoomStatus(roomNo, housekeeping) {
@@ -197,6 +239,13 @@ module.exports = {
   listRooms,
   roomsFor,
   busyRoomNos,
+  listWalkins,
+  activeWalkins,
+  walkinsBetween,
+  findWalkinById,
+  createWalkin,
+  endWalkin,
+  walkinForRoom,
   advancePeriodsBetween,
   findBookingById,
   findBookingByRef,
