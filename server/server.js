@@ -26,12 +26,28 @@ const WHATSAPP_ALERT_TO = String(process.env.WHATSAPP_ALERT_TO || '').replace(/\
 const WHATSAPP_BOOKING_TEMPLATE = process.env.WHATSAPP_BOOKING_TEMPLATE || '';
 const WHATSAPP_TEMPLATE_LANGUAGE = process.env.WHATSAPP_TEMPLATE_LANGUAGE || 'en_US';
 const WHATSAPP_GRAPH_API_VERSION = process.env.WHATSAPP_GRAPH_API_VERSION || 'v23.0';
-const whatsappConfigured = Boolean(WHATSAPP_ACCESS_TOKEN && WHATSAPP_PHONE_NUMBER_ID && WHATSAPP_ALERT_TO && WHATSAPP_BOOKING_TEMPLATE);
-const VAPID_PUBLIC_KEY = process.env.VAPID_PUBLIC_KEY || '';
-const VAPID_PRIVATE_KEY = process.env.VAPID_PRIVATE_KEY || '';
-const VAPID_SUBJECT = process.env.VAPID_SUBJECT || '';
-const pushConfigured = Boolean(VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY && VAPID_SUBJECT);
-if (pushConfigured) webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
+// Names only: the staff app lists exactly what is still missing.
+const WHATSAPP_REQUIRED = ['WHATSAPP_ACCESS_TOKEN', 'WHATSAPP_PHONE_NUMBER_ID', 'WHATSAPP_ALERT_TO', 'WHATSAPP_BOOKING_TEMPLATE'];
+const whatsappMissing = WHATSAPP_REQUIRED.filter((name) => !String(process.env[name] || '').trim());
+const whatsappConfigured = whatsappMissing.length === 0 && WHATSAPP_ALERT_TO.length >= 8;
+
+// Phone alerts need no manual setup: the app keeps its own VAPID key pair with the
+// data and only uses VAPID_* when it is explicitly provided.
+const VAPID_SUBJECT = (process.env.VAPID_SUBJECT || 'mailto:staff@haribolsquare.lk').trim();
+let vapid;
+if (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY) {
+  vapid = { publicKey: process.env.VAPID_PUBLIC_KEY.trim(), privateKey: process.env.VAPID_PRIVATE_KEY.trim(), source: 'environment' };
+} else {
+  const saved = store.vapidKeys();
+  if (saved) vapid = { publicKey: saved.publicKey, privateKey: saved.privateKey, source: 'generated' };
+  else {
+    const created = store.rememberVapidKeys(webpush.generateVAPIDKeys());
+    vapid = { publicKey: created.publicKey, privateKey: created.privateKey, source: 'generated' };
+    console.log('Generated staff phone alert keys and saved them with the data.');
+  }
+}
+const pushConfigured = Boolean(vapid && vapid.publicKey && vapid.privateKey);
+if (pushConfigured) webpush.setVapidDetails(VAPID_SUBJECT, vapid.publicKey, vapid.privateKey);
 
 // ---------- helpers ----------
 const HOT_WATER_PER_DAY = 500; // Note 3

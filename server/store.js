@@ -71,6 +71,19 @@ function generatedSecret() {
   return state.meta.jwtSecret;
 }
 
+// VAPID keys for staff phone alerts. They are generated once and kept with the
+// data, so phone alerts work without any manual environment setup.
+function vapidKeys() {
+  const saved = state.meta.vapid;
+  return saved && saved.publicKey && saved.privateKey ? saved : null;
+}
+
+function rememberVapidKeys(keys) {
+  state.meta.vapid = { publicKey: keys.publicKey, privateKey: keys.privateKey, createdAt: new Date().toISOString() };
+  save();
+  return state.meta.vapid;
+}
+
 function generatedAdminPassword() {
   if (!state.meta.adminPassword) {
     state.meta.adminPassword = crypto.randomBytes(9).toString('base64url');
@@ -177,6 +190,8 @@ module.exports = {
   save,
   generatedSecret,
   generatedAdminPassword,
+  vapidKeys,
+  rememberVapidKeys,
   listRooms,
   roomsFor,
   busyRoomNos,
