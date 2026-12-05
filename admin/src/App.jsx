@@ -6,7 +6,7 @@ const rs = (n) => 'Rs ' + Number(n || 0).toLocaleString('en-LK');
 const fmt = (d) => new Date(d + 'T00:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
 const fmtFull = (d) => new Date(d + 'T00:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
 const addDays = (d, n) => new Date(Date.parse(d) + n * 864e5).toISOString().slice(0, 10);
-const LABEL = { pending: 'Pending approval', payment_submitted: 'Payment to check', confirmed: 'Confirmed', checked_in: 'Checked in', checked_out: 'Checked out', rejected: 'Rejected', cancelled: 'Cancelled' };
+const LABEL = { pending: 'Pending approval', payment_submitted: 'Payment to check', confirmed: 'Confirmed', checked_in: 'Checked in', checked_out: 'Checked out', rejected: 'Rejected', cancelled: 'Cancelled', cancel_requested: 'Cancel requested' };
 function beep() {
   try {
     const Ctx = window.AudioContext || window.webkitAudioContext;
@@ -304,12 +304,18 @@ function Dashboard({ token, logout, canInstall, installApp }) {
   }
 
   async function act(b, action, extra = {}) {
-    if (['reject', 'cancel'].includes(action) && !confirm(`${action === 'reject' ? 'Reject' : 'Cancel'} booking ${b.ref}?`)) return;
+    // An advance that was already paid is never refunded, so say so before cancelling.
+    const paid = Number(b.paidAmount || b.payment?.amount || 0);
+    const kept = paid > 0 ? ` The advance of ${rs(paid)} is not refundable.` : '';
+    if (action === 'reject' && !confirm(`Reject booking ${b.ref}?`)) return;
+    if (action === 'cancel' && !confirm(`Cancel booking ${b.ref}?${kept}`)) return;
+    if (action === 'approve_cancel' && !confirm(`Approve the cancellation of ${b.ref}?${kept || ' No advance was paid.'}`)) return;
+    if (action === 'decline_cancel' && !confirm(`Keep booking ${b.ref}? The guest stays booked and is not cancelled.`)) return;
     try { await api('/api/admin/bookings/' + b._id, 'PATCH', { action, ...extra }); setMsg(''); load(); } catch (e) { setMsg(e.message); }
   }
   async function hk(roomNo, housekeeping) { try { await api('/api/admin/rooms/' + roomNo, 'PATCH', { housekeeping }); load(); } catch (e) { setMsg(e.message); } }
 
-  const TABS = [['approve', 'To approve', sum?.toApprove], ['arrivals', 'Arrivals', sum?.arrivals], ['inhouse', 'In house', sum?.inHouse], ['upcoming', 'Confirmed'], ['past', 'History'], ['rooms', 'Rooms', sum?.dirty], ['busyDates', 'Advance dates']];
+  const TABS = [['approve', 'To approve', sum?.toApprove], ['cancel', 'Cancel requests', sum?.cancelRequests], ['arrivals', 'Arrivals', sum?.arrivals], ['inhouse', 'In house', sum?.inHouse], ['upcoming', 'Confirmed'], ['past', 'History'], ['rooms', 'Rooms', sum?.dirty], ['busyDates', 'Advance dates']];
   const pushLabels = {
     checking: 'Checking alerts…',
     off: 'Enable phone alerts',
@@ -472,7 +478,13 @@ function Card({ b, act }) {
       {b.payment?.reference && <p className="payinfo">Guest says paid {rs(b.payment.amount)}, reference <b>{b.payment.reference}</b>. Suggested advance {rs(b.advance)}.</p>}
       {pending && !b.payment?.reference && <p className="payinfo">{b.advanceRequired ? `Advance of at least ${rs(b.advance)} is required before confirmation.` : 'No advance required for these dates. Review availability and approve or reject this request.'}</p>}
       {b.advanceRequired && b.payment?.reference && !paymentMeetsAdvance && <p className="err">Payment is below the required advance of {rs(b.advance)}. Do not confirm yet.</p>}
+      {b.status === 'cancel_requested' && <p className="payinfo">Guest asked to cancel{b.cancelRequest?.reason ? `: “${b.cancelRequest.reason}”` : '.'} {b.paidAmount > 0 ? `Advance ${rs(b.paidAmount)} is not refundable.` : 'No advance was paid.'}</p>}
+      {b.status === 'cancelled' && <p className="payinfo">Cancelled{b.cancelledBy ? ` (${b.cancelledBy})` : ''}{b.advanceForfeited > 0 ? `. Advance ${rs(b.advanceForfeited)} kept, not refundable.` : '.'}</p>}
       <div className="acts">
+        {b.status === 'cancel_requested' && <>
+          <button className="b red" onClick={() => act(b, 'approve_cancel')}>Approve cancellation</button>
+          <button className="b line" onClick={() => act(b, 'decline_cancel')}>Keep booking</button>
+        </>}
         {pending && <>
           {b.payment?.reference && <input type="number" min={b.advanceRequired ? b.advance : 0} value={paid} onChange={(e) => setPaid(e.target.value)} aria-label="Advance received" />}
           <button className="b green" disabled={b.advanceRequired && !paymentMeetsAdvance} onClick={() => act(b, 'confirm', { paidAmount: Number(paid) })}>
@@ -484,6 +496,7 @@ function Card({ b, act }) {
           <button className="b green" onClick={() => act(b, 'checkin')}>Check in</button>
           <button className="b line" onClick={() => act(b, 'cancel')}>Cancel</button>
         </>}
+        {['pending', 'payment_submitted'].includes(b.status) && <button className="b line" onClick={() => act(b, 'cancel')}>Cancel</button>}
         {b.status === 'checked_in' && <button className="b red" onClick={() => act(b, 'checkout')}>Check out</button>}
         {['confirmed', 'checked_in'].includes(b.status) && <>
           <input type="number" value={paid} onChange={(e) => setPaid(e.target.value)} aria-label="Total paid" />
