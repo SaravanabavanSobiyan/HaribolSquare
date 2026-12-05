@@ -29,6 +29,7 @@ const fmt = (d) => new Date(d + 'T00:00:00').toLocaleDateString('en-GB', { day: 
 const STATUS = {
   pending: 'Waiting for staff approval',
   payment_submitted: 'Payment sent, staff are checking',
+  cancel_requested: 'Cancellation asked for, staff are reviewing',
   confirmed: 'Confirmed',
   checked_in: 'Checked in',
   checked_out: 'Checked out',
@@ -89,7 +90,7 @@ export default function App() {
           <img src="/images/haribol-logo.png" alt="Haribol Square" />
         </a>
         <nav>
-          <a href="#book">Book</a><a href="#gallery">Gallery</a><a href="#rates">Rates</a><a href="#food">Food menu</a><a href="#about">About</a><a href="#contact">Contact</a>
+          <a href="#book">Book</a><a href="#mybooking">My booking</a><a href="#gallery">Gallery</a><a href="#rates">Rates</a><a href="#food">Food menu</a><a href="#about">About</a><a href="#contact">Contact</a>
         </nav>
         <a className="facebook-link social-link tiktok-link" href={TIKTOK_URL} target="_blank" rel="noopener noreferrer" aria-label="Visit Haribol Square on TikTok (opens in a new tab)">
           <span className="tiktok-mark" aria-hidden="true">♪</span><span className="facebook-word">TikTok</span>
@@ -454,6 +455,7 @@ function Booking({ info }) {
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState(null);
+  const [mineVersion, setMineVersion] = useState(0);
   const detailsRef = useRef(null);
   const stepPanelRef = useRef(null);
   const [form, setForm] = useState({ name: '', phone: '', email: '', address: '', checkInTime: '22:00', checkOutTime: '22:00', people: 2, hotWater: false, notes: '' });
@@ -543,6 +545,8 @@ function Booking({ info }) {
       const body = { ...form, checkIn: ci, checkOut: co, people: Number(form.people) };
       if (mode === 'bungalow') body.bungalow = bsel; else body.items = Object.entries(sel).map(([n, k]) => toItem(n, k));
       const b = await api('/api/bookings', { method: 'POST', body });
+      rememberMine({ ref: b.ref, phone: form.phone });
+      setMineVersion((v) => v + 1);
       setDone({ ...b, _phone: form.phone });
       window.scrollTo({ top: document.getElementById('book').offsetTop - 60, behavior: 'smooth' });
     } catch (e2) { setErr(e2.message); load(); } finally { setBusy(false); }
@@ -702,12 +706,9 @@ function Booking({ info }) {
                 <div className="booking-error" role="alert"><p className="err">{err}</p><button type="button" className="btn ghost-dark small" onClick={() => setStep(data ? 'rooms' : 'dates')}>Back to availability</button></div>
               )}
             </div>
-            <details className="track-disclosure">
-              <summary>Already booked? Check your booking</summary>
-              <Track info={info} onFound={setDone} />
-            </details>
           </>
         )}
+        <MyBookings version={mineVersion} onOpen={(b) => setDone(b)} />
       </div>
     </section>
   );
@@ -716,7 +717,21 @@ function Booking({ info }) {
 function Summary({ b, info, onChange, onNew }) {
   const [pay, setPay] = useState({ reference: '', amount: b.advance });
   const [msg, setMsg] = useState('');
+  const [cancelling, setCancelling] = useState(false);
+  const [cancelMsg, setCancelMsg] = useState('');
   const bank = info.hotel.bank;
+  async function cancelStay() {
+    const paid = Number(b.paidAmount || 0);
+    const warn = paid > 0
+      ? `Ask to cancel ${b.ref}? The advance of ${rs(paid)} you already paid is not refundable.`
+      : `Ask to cancel ${b.ref}? Our staff will confirm the cancellation.`;
+    if (!window.confirm(warn)) return;
+    setCancelling(true); setCancelMsg('');
+    try {
+      const nb = await api(`/api/bookings/${b.ref}/cancel-request`, { method: 'POST', body: { phone: b._phone } });
+      onChange({ ...nb, _phone: b._phone });
+    } catch (er) { setCancelMsg(er.message); } finally { setCancelling(false); }
+  }
   async function sendPay(e) {
     e.preventDefault(); setMsg('');
     try { const nb = await api(`/api/bookings/${b.ref}/payment`, { method: 'POST', body: { phone: b._phone, ...pay } }); onChange({ ...nb, _phone: b._phone }); }
@@ -751,7 +766,15 @@ function Summary({ b, info, onChange, onNew }) {
       {['pending', 'payment_submitted'].includes(b.status) && !b.advanceRequired && (
         <p className="no-advance-note">No advance is required for these dates. Your booking request is waiting for staff to review availability and approve it.</p>
       )}
-      <p className="muted">Save your reference. You can check your booking any time below with your reference and phone number, or call {info.hotel.phones[0]}.</p>
+      {CANCELABLE.includes(b.status) && (
+        <div className="cancel-stay">
+          <h3>Need to cancel this booking?</h3>
+          <p>You can ask us to cancel at any time. {b.paidAmount > 0 ? `The advance of ${rs(b.paidAmount)} you already paid is not refundable.` : 'No advance has been paid.'} Our staff confirm every cancellation, and the status here updates when they do.</p>
+          <button className="btn ghost-dark" onClick={cancelStay} disabled={cancelling}>{cancelling ? 'Sending…' : 'Request cancellation'}</button>
+          {cancelMsg && <p className="err" role="alert">{cancelMsg}</p>}
+        </div>
+      )}
+      <p className="muted">Save your reference. Your booking stays in “My bookings” below with its live status, or call {info.hotel.phones[0]}.</p>
       <button className="btn ghost-dark" onClick={onNew}>Make another booking</button>
     </div>
   );
