@@ -780,25 +780,132 @@ function Summary({ b, info, onChange, onNew }) {
   );
 }
 
-function Track({ info, onFound }) {
-  const [ref, setRef] = useState('');
-  const [phone, setPhone] = useState('');
+// A guest never needs an account: the bookings they made are remembered on this
+// device (reference + phone only) so they can always come back and see the live
+// status after staff approve, and ask for a cancellation.
+const MINE_KEY = 'hb_my_bookings';
+const CANCELABLE = ['pending', 'payment_submitted', 'confirmed'];
+
+function readMine() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(MINE_KEY) || '[]');
+    return Array.isArray(raw) ? raw.filter((x) => x && x.ref && x.phone) : [];
+  } catch { return []; }
+}
+function writeMine(list) {
+  try { localStorage.setItem(MINE_KEY, JSON.stringify(list.slice(-12))); } catch { /* storage is optional */ }
+  return list;
+}
+function rememberMine(entry) {
+  return writeMine([...readMine().filter((x) => x.ref !== entry.ref), entry]);
+}
+
+function MyBookings({ version, onOpen }) {
+  const [mine, setMine] = useState(readMine);
+  const [rows, setRows] = useState([]);
+  const [loading, setLoading] = useState(false);
   const [err, setErr] = useState('');
-  async function go(e) {
-    e.preventDefault(); setErr('');
-    try { const b = await api(`/api/bookings/lookup?ref=${encodeURIComponent(ref)}&phone=${encodeURIComponent(phone)}`); onFound({ ...b, _phone: phone }); }
-    catch (er) { setErr(er.message); }
+  const [busyRef, setBusyRef] = useState('');
+  const [reasons, setReasons] = useState({});
+  const [add, setAdd] = useState({ ref: '', phone: '' });
+  const [addErr, setAddErr] = useState('');
+
+  useEffect(() => { setMine(readMine()); }, [version]);
+
+  const load = useCallback(async (list) => {
+    if (!list.length) { setRows([]); return; }
+    setLoading(true);
+    try {
+      const found = await Promise.all(list.map((x) =>
+        api(`/api/bookings/lookup?ref=${encodeURIComponent(x.ref)}&phone=${encodeURIComponent(x.phone)}`)
+          .then((b) => ({ ...b, _phone: x.phone }))
+          .catch(() => null)));
+      setRows(found.filter(Boolean));
+      setErr('');
+    } catch (e) { setErr(e.message); } finally { setLoading(false); }
+  }, []);
+
+  useEffect(() => { load(mine); }, [mine, load]);
+  // Keep the status current, so an approval by staff shows up without a reload.
+  useEffect(() => {
+    if (!mine.length) return undefined;
+    const timer = setInterval(() => load(mine), 20000);
+    return () => clearInterval(timer);
+  }, [mine, load]);
+
+  async function askCancel(row) {
+    const paid = Number(row.paidAmount || 0);
+    const warn = paid > 0
+      ? `Ask to cancel ${row.ref}? The advance of ${rs(paid)} you already paid is not refundable.`
+      : `Ask to cancel ${row.ref}? Our staff will confirm the cancellation.`;
+    if (!window.confirm(warn)) return;
+    setBusyRef(row.ref); setErr('');
+    try {
+      const nb = await api(`/api/bookings/${row.ref}/cancel-request`, { method: 'POST', body: { phone: row._phone, reason: reasons[row.ref] || '' } });
+      setRows((prev) => prev.map((x) => (x.ref === nb.ref ? { ...nb, _phone: row._phone } : x)));
+      setReasons((r) => ({ ...r, [row.ref]: '' }));
+    } catch (e) { setErr(e.message); } finally { setBusyRef(''); }
   }
+
+  async function find(e) {
+    e.preventDefault(); setAddErr('');
+    try {
+      const b = await api(`/api/bookings/lookup?ref=${encodeURIComponent(add.ref)}&phone=${encodeURIComponent(add.phone)}`);
+      setMine(rememberMine({ ref: b.ref, phone: add.phone }));
+      setRows((prev) => [{ ...b, _phone: add.phone }, ...prev.filter((x) => x.ref !== b.ref)]);
+      setAdd({ ref: '', phone: '' });
+    } catch (e2) { setAddErr(e2.message); }
+  }
+
+  function forget(ref) {
+    setMine(writeMine(readMine().filter((x) => x.ref !== ref)));
+    setRows((prev) => prev.filter((x) => x.ref !== ref));
+  }
+
   return (
-    <form className="track" onSubmit={go}>
-      <h3>Already booked? Check your booking</h3>
-      <div className="row">
-        <input required placeholder="Reference e.g. HB-AB12CD" value={ref} onChange={(e) => setRef(e.target.value)} />
-        <input required type="tel" placeholder="Phone number used" value={phone} onChange={(e) => setPhone(e.target.value)} />
-        <button className="btn dark">Find booking</button>
-      </div>
-      {err && <p className="err">{err}</p>}
-    </form>
+    <section id="mybooking" className="mybookings">
+      <h3>My bookings</h3>
+      <p className="muted">Bookings made on this device stay here with their live status — no login needed. When our staff approve or cancel a booking, it updates here.</p>
+      {err && <p className="err" role="alert">{err}</p>}
+      {loading && !rows.length && <p className="muted">Checking your bookings…</p>}
+      {!loading && !rows.length && <p className="muted">No booking is saved on this device yet.</p>}
+      {rows.map((b) => (
+        <article key={b.ref} className={'mybooking s-' + b.status}>
+          <header>
+            <b>{b.ref}</b>
+            <span className={'status s-' + b.status}>{b.status === 'pending' && b.advanceRequired ? 'Waiting for advance payment' : STATUS[b.status]}</span>
+          </header>
+          <p>{fmt(b.checkIn)} – {fmt(b.checkOut)}, {b.nights} night{b.nights > 1 ? 's' : ''} · {b.bungalow ? `Bungalow ${b.bungalow.code}, rooms ` : 'Rooms '}{b.roomNos.join(', ')}</p>
+          <p>Total {rs(b.total)}{b.paidAmount > 0 ? `, paid ${rs(b.paidAmount)}` : ''}</p>
+          {b.status === 'cancel_requested' && (
+            <p className="muted">Your cancellation is with our staff. {b.paidAmount > 0 ? `The advance of ${rs(b.paidAmount)} is not refundable.` : 'No advance was paid.'}</p>
+          )}
+          {b.status === 'cancelled' && (
+            <p className="muted">This booking is cancelled. {b.advanceForfeited > 0 ? `The advance of ${rs(b.advanceForfeited)} is not refundable.` : ''}</p>
+          )}
+          {b.status === 'confirmed' && <p className="muted">Confirmed by our staff. Please bring a valid ID for every guest at check-in.</p>}
+          <div className="acts">
+            {CANCELABLE.includes(b.status) && (
+              <>
+                <input className="cancel-reason" placeholder="Reason for cancelling (optional)" value={reasons[b.ref] || ''} onChange={(e) => setReasons((r) => ({ ...r, [b.ref]: e.target.value }))} aria-label={'Cancellation reason for ' + b.ref} />
+                <button type="button" className="btn ghost-dark small" disabled={busyRef === b.ref} onClick={() => askCancel(b)}>{busyRef === b.ref ? 'Sending…' : 'Request cancellation'}</button>
+              </>
+            )}
+            <button type="button" className="btn ghost-dark small" onClick={() => onOpen({ ...b })}>Open booking</button>
+            <button type="button" className="btn ghost-dark small" onClick={() => forget(b.ref)}>Remove from this device</button>
+          </div>
+        </article>
+      ))}
+      <form className="track" onSubmit={find}>
+        <h4>Booked on another phone?</h4>
+        <div className="row">
+          <input required placeholder="Reference e.g. HB-AB12CD" value={add.ref} onChange={(e) => setAdd({ ...add, ref: e.target.value })} />
+          <input required type="tel" placeholder="Phone number used" value={add.phone} onChange={(e) => setAdd({ ...add, phone: e.target.value })} />
+          <button className="btn dark">Add booking</button>
+        </div>
+        {addErr && <p className="err">{addErr}</p>}
+      </form>
+    </section>
   );
 }
 
