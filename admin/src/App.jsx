@@ -1,0 +1,348 @@
+import { useCallback, useEffect, useState } from 'react';
+
+const API = import.meta.env.VITE_API_URL || '';
+const rs = (n) => 'Rs ' + Number(n || 0).toLocaleString('en-LK');
+const fmt = (d) => new Date(d + 'T00:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+const fmtFull = (d) => new Date(d + 'T00:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
+const addDays = (d, n) => new Date(Date.parse(d) + n * 864e5).toISOString().slice(0, 10);
+const LABEL = { pending: 'Pending approval', payment_submitted: 'Payment to check', confirmed: 'Confirmed', checked_in: 'Checked in', checked_out: 'Checked out', rejected: 'Rejected', cancelled: 'Cancelled' };
+const vapidKeyBytes = (key) => {
+  const padding = '='.repeat((4 - (key.length % 4)) % 4);
+  const base64 = (key + padding).replace(/-/g, '+').replace(/_/g, '/');
+  return Uint8Array.from(window.atob(base64), (char) => char.charCodeAt(0));
+};
+
+function useApi(token, onAuthFail) {
+  return useCallback(async (path, method = 'GET', body) => {
+    const r = await fetch(API + path, { method, headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token }, body: body ? JSON.stringify(body) : undefined });
+    const d = await r.json().catch(() => ({}));
+    if (r.status === 401) onAuthFail();
+    if (!r.ok) throw new Error(d.error || 'Request failed');
+    return d;
+  }, [token, onAuthFail]);
+}
+
+export default function App() {
+  const [token, setToken] = useState(() => sessionStorage.getItem('hb_token') || '');
+  const [installPrompt, setInstallPrompt] = useState(null);
+  const [installed, setInstalled] = useState(() => window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true);
+  const logout = useCallback(() => { sessionStorage.removeItem('hb_token'); setToken(''); }, []);
+  useEffect(() => {
+    const beforeInstall = (event) => { event.preventDefault(); setInstallPrompt(event); };
+    const onInstalled = () => { setInstalled(true); setInstallPrompt(null); };
+    window.addEventListener('beforeinstallprompt', beforeInstall);
+    window.addEventListener('appinstalled', onInstalled);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', beforeInstall);
+      window.removeEventListener('appinstalled', onInstalled);
+    };
+  }, []);
+  async function installApp() {
+    if (!installPrompt) return;
+    await installPrompt.prompt();
+    await installPrompt.userChoice;
+    setInstallPrompt(null);
+  }
+  return token
+    ? <Dashboard token={token} logout={logout} canInstall={!!installPrompt && !installed} installApp={installApp} />
+    : <Login onLogin={(t) => { sessionStorage.setItem('hb_token', t); setToken(t); }} canInstall={!!installPrompt && !installed} installApp={installApp} />;
+}
+
+function Login({ onLogin, canInstall, installApp }) {
+  const [f, setF] = useState({ username: '', password: '' });
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+  async function go(e) {
+    e.preventDefault(); setErr(''); setBusy(true);
+    try {
+      const r = await fetch(API + '/api/admin/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(f) });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || 'Could not sign in');
+      onLogin(d.token);
+    } catch (e2) {
+      setErr(e2.message || 'Could not reach the server. Check your connection and try again.');
+    } finally { setBusy(false); }
+  }
+  return (
+    <div className="login">
+      <form onSubmit={go}>
+        <img className="login-logo" src="/logo.png" alt="Haribol Square" />
+        <p className="login-subtitle">Staff sign in</p>
+        <input required placeholder="Username" autoComplete="username" value={f.username} onChange={(e) => setF({ ...f, username: e.target.value })} />
+        <input required type="password" placeholder="Password" autoComplete="current-password" value={f.password} onChange={(e) => setF({ ...f, password: e.target.value })} />
+        {err && <p className="err" role="alert">{err}</p>}
+        <button className="b red" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
+        {canInstall && <button type="button" className="b install-btn" onClick={installApp}>Install staff app</button>}
+        <p className="install-hint">Install on Android: open this link in Chrome and choose Install app. On iPhone: tap Share, then Add to Home Screen.</p>
+      </form>
+    </div>
+  );
+}
+
+function Dashboard({ token, logout, canInstall, installApp }) {
+  const api = useApi(token, logout);
+  const [tab, setTab] = useState('approve');
+  const [sum, setSum] = useState(null);
+  const [list, setList] = useState([]);
+  const [rooms, setRooms] = useState([]);
+  const [advanceDates, setAdvanceDates] = useState([]);
+  const [msg, setMsg] = useState('');
+  const [lastUpdated, setLastUpdated] = useState(null);
+  const [notificationConfig, setNotificationConfig] = useState(null);
+  const [pushStatus, setPushStatus] = useState('checking');
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushMessage, setPushMessage] = useState('');
+
+  const load = useCallback(async () => {
+    try {
+      const [s, r] = await Promise.all([api('/api/admin/summary'), api('/api/admin/rooms')]);
+      const bookings = !['rooms', 'busyDates'].includes(tab) ? await api('/api/admin/bookings?filter=' + tab) : null;
+      const dates = tab === 'busyDates' ? await api('/api/admin/advance-dates') : null;
+      setSum(s); setRooms(r);
+      if (bookings) setList(bookings);
+      if (dates) setAdvanceDates(dates);
+      setMsg('');
+      setLastUpdated(new Date());
+    } catch (e) { setMsg(e.message); }
+  }, [api, tab]);
+  useEffect(() => { load(); const t = setInterval(load, 10000); return () => clearInterval(t); }, [load]);
+
+  useEffect(() => {
+    let active = true;
+    async function checkNotifications() {
+      try {
+        const config = await api('/api/admin/notifications/config');
+        if (!active) return;
+        setNotificationConfig(config);
+        if (!window.isSecureContext || !('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+          setPushStatus('unsupported');
+          return;
+        }
+        if (Notification.permission === 'denied') { setPushStatus('denied'); return; }
+        const registration = await navigator.serviceWorker.getRegistration('/');
+        const subscription = registration && await registration.pushManager.getSubscription();
+        if (active) setPushStatus(subscription ? 'enabled' : config.pushConfigured ? 'off' : 'not-configured');
+      } catch (e) {
+        if (active) {
+          setPushStatus('error');
+          setPushMessage(e.message);
+        }
+      }
+    }
+    checkNotifications();
+    return () => { active = false; };
+  }, [api]);
+
+  async function enablePhoneAlerts() {
+    setPushBusy(true);
+    setPushMessage('');
+    try {
+      const config = notificationConfig || await api('/api/admin/notifications/config');
+      if (!config.pushConfigured || !config.pushPublicKey) throw new Error('Phone alerts are not configured on the API. Add VAPID keys, then reload this app.');
+      const permission = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission();
+      if (permission !== 'granted') {
+        setPushStatus(permission === 'denied' ? 'denied' : 'off');
+        throw new Error(permission === 'denied' ? 'Notifications are blocked. Allow them in this phone’s browser settings.' : 'Allow notifications to receive new booking alerts.');
+      }
+      const registration = await navigator.serviceWorker.register('/service-worker.js');
+      let subscription = await registration.pushManager.getSubscription();
+      if (!subscription) {
+        subscription = await registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: vapidKeyBytes(config.pushPublicKey),
+        });
+      }
+      await api('/api/admin/notifications/subscribe', 'POST', subscription.toJSON());
+      setPushStatus('enabled');
+      setPushMessage('Booking alerts are enabled on this phone.');
+    } catch (e) {
+      if (Notification.permission === 'denied') setPushStatus('denied');
+      else if (pushStatus !== 'not-configured') setPushStatus('error');
+      setPushMessage(e.message);
+    } finally { setPushBusy(false); }
+  }
+
+  async function disablePhoneAlerts() {
+    setPushBusy(true);
+    setPushMessage('');
+    try {
+      const registration = await navigator.serviceWorker.getRegistration('/');
+      const subscription = registration && await registration.pushManager.getSubscription();
+      if (subscription) {
+        await api('/api/admin/notifications/subscribe', 'DELETE', { endpoint: subscription.endpoint });
+        await subscription.unsubscribe();
+      }
+      setPushStatus('off');
+      setPushMessage('Booking alerts are off on this phone.');
+    } catch (e) {
+      setPushMessage(e.message);
+    } finally { setPushBusy(false); }
+  }
+
+  async function act(b, action, extra = {}) {
+    if (['reject', 'cancel'].includes(action) && !confirm(`${action === 'reject' ? 'Reject' : 'Cancel'} booking ${b.ref}?`)) return;
+    try { await api('/api/admin/bookings/' + b._id, 'PATCH', { action, ...extra }); setMsg(''); load(); } catch (e) { setMsg(e.message); }
+  }
+  async function hk(roomNo, housekeeping) { try { await api('/api/admin/rooms/' + roomNo, 'PATCH', { housekeeping }); load(); } catch (e) { setMsg(e.message); } }
+
+  const TABS = [['approve', 'To approve', sum?.toApprove], ['arrivals', 'Arrivals', sum?.arrivals], ['inhouse', 'In house', sum?.inHouse], ['upcoming', 'Confirmed'], ['past', 'History'], ['rooms', 'Rooms', sum?.dirty], ['busyDates', 'Advance dates']];
+  const pushLabels = {
+    checking: 'Checking alerts…',
+    off: 'Enable phone alerts',
+    enabled: 'Turn off phone alerts',
+    'not-configured': 'Phone alerts need setup',
+    denied: 'Notifications blocked',
+    unsupported: 'Phone alerts unavailable',
+    error: 'Retry phone alerts',
+  };
+  const pushUnavailable = ['checking', 'not-configured', 'denied', 'unsupported'].includes(pushStatus);
+  const notificationHelp = pushStatus === 'not-configured'
+    ? 'Add VAPID keys to the API environment to enable phone alerts.'
+    : pushStatus === 'denied'
+      ? 'Allow notifications in this phone’s browser settings.'
+      : pushStatus === 'unsupported'
+        ? 'Install/open the staff app in a browser that supports notifications over HTTPS.'
+        : notificationConfig && !notificationConfig.whatsappConfigured
+          ? 'WhatsApp alerts need Meta Cloud API credentials and an approved message template.'
+          : '';
+  return (
+    <div className="app">
+      <header>
+        <img className="staff-logo" src="/logo.png" alt="Haribol Square" />
+        <span className="live-state" aria-live="polite">{lastUpdated ? `Live · updated ${lastUpdated.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : 'Connecting…'}</span>
+        {canInstall && <button className="b install-btn" onClick={installApp}>Install app</button>}
+        <button className="b line" onClick={logout}>Sign out</button>
+      </header>
+      <section className="notification-tools" aria-label="Booking notifications">
+        <div>
+          <b>New booking alerts</b>
+          <span>WhatsApp: {notificationConfig ? notificationConfig.whatsappConfigured ? 'configured' : 'setup required' : 'checking…'} · This phone: {pushStatus === 'enabled' ? 'on' : pushStatus === 'off' ? 'off' : pushStatus.replace('-', ' ')}</span>
+          {notificationHelp && <small>{notificationHelp}</small>}
+        </div>
+        <button className={'b ' + (pushStatus === 'enabled' ? 'green' : 'line')} onClick={pushStatus === 'enabled' ? disablePhoneAlerts : enablePhoneAlerts} disabled={pushBusy || pushUnavailable}>
+          {pushBusy ? 'Saving…' : pushLabels[pushStatus] || 'Enable phone alerts'}
+        </button>
+      </section>
+      {pushMessage && <p className={pushStatus === 'enabled' || pushStatus === 'off' ? 'notification-message' : 'err'} role="status">{pushMessage}</p>}
+      <div className="stats">
+        <div><b>{sum?.toApprove ?? '-'}</b>to approve</div><div><b>{sum?.arrivals ?? '-'}</b>arriving today</div>
+        <div><b>{sum?.departures ?? '-'}</b>due to leave</div><div><b>{sum?.inHouse ?? '-'}</b>in house</div><div><b>{sum?.dirty ?? '-'}</b>to clean</div>
+      </div>
+      <nav>{TABS.map(([k, l, n]) => <button key={k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>{l}{n ? <i>{n}</i> : null}</button>)}</nav>
+      {msg && <p className="err" role="alert">{msg}</p>}
+
+      {tab === 'rooms' ? (
+        <div className="rgrid">
+          {rooms.map((r) => (
+            <div key={r.roomNo} className={'rc ' + r.housekeeping}>
+              <h3>{r.roomNo}<small>{r.bungalow}</small></h3>
+              <p>{r.occupant ? `Guest: ${r.occupant.name} (out ${fmt(r.occupant.checkOut)})` : 'Empty'}</p>
+              <p className="st">{r.housekeeping === 'ready' ? 'Clean and ready' : r.housekeeping === 'dirty' ? 'Needs cleaning' : 'Maintenance'}</p>
+              <div className="acts">
+                {r.housekeeping !== 'ready' && <button className="b green" onClick={() => hk(r.roomNo, 'ready')}>Mark cleaned, ready</button>}
+                {r.housekeeping === 'ready' && !r.occupant && <button className="b line" onClick={() => hk(r.roomNo, 'dirty')}>Needs cleaning</button>}
+                {r.housekeeping !== 'maintenance' && !r.occupant && <button className="b line" onClick={() => hk(r.roomNo, 'maintenance')}>Maintenance</button>}
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : tab === 'busyDates' ? (
+        <AdvanceDates dates={advanceDates} api={api} refresh={load} onError={setMsg} today={sum?.today} />
+      ) : (
+        <div className="list">
+          {!list.length && <p className="empty">Nothing here right now.</p>}
+          {list.map((b) => <Card key={b._id} b={b} act={act} />)}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AdvanceDates({ dates, api, refresh, onError, today }) {
+  const [start, setStart] = useState('');
+  const [end, setEnd] = useState('');
+  const [busy, setBusy] = useState(false);
+  const maxDate = today ? addDays(today, 92) : undefined;
+
+  async function addPeriod(e) {
+    e.preventDefault(); setBusy(true); onError('');
+    try {
+      await api('/api/admin/advance-dates', 'POST', { start, end });
+      setStart(''); setEnd('');
+      await refresh();
+    } catch (e2) { onError(e2.message); }
+    finally { setBusy(false); }
+  }
+  async function removePeriod(period) {
+    if (!confirm(`Remove the advance requirement for ${fmtFull(period.start)}${period.start === period.end ? '' : ` to ${fmtFull(period.end)}`}?`)) return;
+    setBusy(true); onError('');
+    try { await api('/api/admin/advance-dates/' + period._id, 'DELETE'); await refresh(); }
+    catch (e) { onError(e.message); }
+    finally { setBusy(false); }
+  }
+
+  return (
+    <section className="advance-dates">
+      <h2>Busy dates requiring an advance</h2>
+      <p>Guests must submit the required advance before staff can confirm requests that include any night in these periods. Requests for other dates can be approved without an upfront payment.</p>
+      <form className="advance-form" onSubmit={addPeriod}>
+        <label>First night<input type="date" required min={today} max={maxDate} value={start} onChange={(e) => { setStart(e.target.value); if (end && end < e.target.value) setEnd(''); }} /></label>
+        <label>Last night<input type="date" required min={start || today} max={maxDate} value={end} onChange={(e) => setEnd(e.target.value)} disabled={!start} /></label>
+        <button className="b red" disabled={busy || !start || !end}>{busy ? 'Saving…' : 'Require advance on these dates'}</button>
+      </form>
+      <div className="advance-list">
+        {!dates.length && <p className="empty">No busy dates set. New requests can be submitted without an advance.</p>}
+        {dates.map((period) => (
+          <article key={period._id} className="advance-period">
+            <div><b>{fmtFull(period.start)}{period.start === period.end ? '' : ` – ${fmtFull(period.end)}`}</b><span>Advance required before confirmation</span></div>
+            <button className="b line" disabled={busy} onClick={() => removePeriod(period)}>Remove</button>
+          </article>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function Card({ b, act }) {
+  const [paid, setPaid] = useState(b.payment?.amount || b.paidAmount || 0);
+  const [note, setNote] = useState(b.staffNote || '');
+  useEffect(() => { setPaid(b.payment?.amount || b.paidAmount || 0); }, [b.payment?.amount, b.paidAmount]);
+  const paymentMeetsAdvance = !!b.payment?.reference && Number(b.payment.amount) >= Number(b.advance);
+  const pending = ['pending', 'payment_submitted'].includes(b.status);
+  return (
+    <article className="bk">
+      <div className="bk-h">
+        <b>{b.ref}</b><span className={'pill ' + b.status}>{b.status === 'pending' ? b.advanceRequired ? 'Awaiting advance' : 'Awaiting approval' : LABEL[b.status]}</span>
+        <span className="tot">{rs(b.total)}{b.paidAmount ? `, paid ${rs(b.paidAmount)}` : ''}</span>
+      </div>
+      <p><b>{b.name}</b>, <a href={`tel:${b.phone}`}>{b.phone}</a> {b.email && `, ${b.email}`}<br />{b.address}</p>
+      <p>{fmt(b.checkIn)} {b.checkInTime} to {fmt(b.checkOut)} {b.checkOutTime}, {b.nights} night(s), {b.people} people<br />
+        {b.bungalow ? `Bungalow ${b.bungalow.code} ${b.bungalow.ac ? 'A/C' : 'Non A/C'}: ` : 'Rooms: '}
+        {b.bungalow ? b.roomNos.join(', ') : b.items.map((i) => `${i.roomNo} (${i.type} ${i.ac ? 'A/C' : 'Non A/C'})`).join(', ')}
+        {b.hotWater ? ', hot water' : ''}</p>
+      {b.notes && <p className="gn">Guest note: {b.notes}</p>}
+      {b.payment?.reference && <p className="payinfo">Guest says paid {rs(b.payment.amount)}, reference <b>{b.payment.reference}</b>. Suggested advance {rs(b.advance)}.</p>}
+      {pending && !b.payment?.reference && <p className="payinfo">{b.advanceRequired ? `Advance of at least ${rs(b.advance)} is required before confirmation.` : 'No advance required for these dates. Review availability and approve or reject this request.'}</p>}
+      {b.advanceRequired && b.payment?.reference && !paymentMeetsAdvance && <p className="err">Payment is below the required advance of {rs(b.advance)}. Do not confirm yet.</p>}
+      <div className="acts">
+        {pending && <>
+          {b.payment?.reference && <input type="number" min={b.advanceRequired ? b.advance : 0} value={paid} onChange={(e) => setPaid(e.target.value)} aria-label="Advance received" />}
+          <button className="b green" disabled={b.advanceRequired && !paymentMeetsAdvance} onClick={() => act(b, 'confirm', { paidAmount: Number(paid) })}>
+            {b.advanceRequired ? paymentMeetsAdvance ? 'Payment checked, confirm' : 'Advance required to confirm' : b.payment?.reference ? 'Payment checked, confirm' : 'Approve booking'}
+          </button>
+          <button className="b line" onClick={() => act(b, 'reject')}>Reject</button>
+        </>}
+        {b.status === 'confirmed' && <>
+          <button className="b green" onClick={() => act(b, 'checkin')}>Check in</button>
+          <button className="b line" onClick={() => act(b, 'cancel')}>Cancel</button>
+        </>}
+        {b.status === 'checked_in' && <button className="b red" onClick={() => act(b, 'checkout')}>Check out</button>}
+        {['confirmed', 'checked_in'].includes(b.status) && <>
+          <input type="number" value={paid} onChange={(e) => setPaid(e.target.value)} aria-label="Total paid" />
+          <button className="b line" onClick={() => act(b, 'payment', { paidAmount: Number(paid) })}>Update paid amount</button>
+        </>}
+        <input className="noteinp" placeholder="Staff note" value={note} onChange={(e) => setNote(e.target.value)} onBlur={() => note !== (b.staffNote || '') && act(b, null, { staffNote: note })} />
+      </div>
+    </article>
+  );
+}
