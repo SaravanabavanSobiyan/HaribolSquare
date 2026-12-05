@@ -505,6 +505,14 @@ const PUBLIC = path.join(__dirname, 'public');
 const adminIndex = path.join(PUBLIC, 'admin', 'index.html');
 const guestIndex = path.join(PUBLIC, 'index.html');
 
+// The alert worker must never be cached and needs an explicit scope header, or a
+// phone keeps an old worker and push subscribe fails with "no active Service Worker".
+app.get('/admin/service-worker.js', (req, res) => {
+  res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+  res.set('Service-Worker-Allowed', '/admin/');
+  res.type('application/javascript');
+  res.sendFile(path.join(PUBLIC, 'admin', 'service-worker.js'));
+});
 app.use('/admin', express.static(path.join(PUBLIC, 'admin'), { index: false, maxAge: '1h' }));
 app.use(express.static(PUBLIC, { index: false, maxAge: '1h' }));
 app.get('/admin', (req, res) => res.sendFile(adminIndex));
