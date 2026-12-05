@@ -121,40 +121,43 @@ async function sendWhatsAppBookingAlert(booking) {
   }
 }
 
-async function sendStaffPushAlert(booking) {
+async function pushToStaff(payload, label) {
   const subscriptions = store.listPushSubscriptions();
-  if (!subscriptions.length) {
-    console.warn(`Staff push alert not sent for ${booking.ref}: no staff phones are subscribed.`);
-    return;
-  }
-  const payload = JSON.stringify({
-    title: 'New booking request',
-    body: `${booking.ref} · ${bookingStayText(booking)} · ${booking.checkIn} · Rs ${Number(booking.total).toLocaleString('en-LK')}`,
-    tag: `booking-${booking.ref}`,
-    url: '/admin/',
-  });
+  if (!subscriptions.length) return { sent: 0, failed: 0, reason: 'no-subscriptions' };
   const results = await Promise.allSettled(subscriptions.map((subscription) => webpush.sendNotification({
     endpoint: subscription.endpoint,
     expirationTime: subscription.expirationTime,
     keys: subscription.keys,
-  }, payload, { TTL: 60, timeout: 5000 })));
+  }, JSON.stringify(payload), { TTL: 60, timeout: 5000 })));
+  let sent = 0;
+  let failed = 0;
   for (let index = 0; index < results.length; index += 1) {
     const result = results[index];
-    if (result.status === 'fulfilled') continue;
-    if ([404, 410].includes(result.reason.statusCode)) {
-      store.removePushSubscription(subscriptions[index].endpoint);
-    } else {
-      console.error(`Staff push alert failed for ${booking.ref}:`, result.reason);
-    }
+    if (result.status === 'fulfilled') { sent += 1; continue; }
+    failed += 1;
+    if ([404, 410].includes(result.reason && result.reason.statusCode)) store.removePushSubscription(subscriptions[index].endpoint);
+    else console.error(`${label} push alert failed:`, (result.reason && result.reason.message) || result.reason);
   }
+  return { sent, failed, reason: sent ? 'sent' : 'failed' };
+}
+
+async function sendStaffPushAlert(booking) {
+  const result = await pushToStaff({
+    title: 'New booking request',
+    body: `${booking.ref} · ${bookingStayText(booking)} · ${booking.checkIn} · Rs ${Number(booking.total).toLocaleString('en-LK')}`,
+    tag: `booking-${booking.ref}`,
+    url: '/admin/',
+  }, `Booking ${booking.ref}`);
+  if (result.reason === 'no-subscriptions') console.warn(`Staff push alert not sent for ${booking.ref}: no staff phones are subscribed yet.`);
+  else if (!result.sent) console.warn(`Staff push alert not delivered for ${booking.ref}: ${result.failed} phone(s) failed.`);
+  return result;
 }
 
 async function notifyStaffOfBooking(booking) {
   const deliveries = [];
   if (whatsappConfigured) deliveries.push(['WhatsApp', sendWhatsAppBookingAlert(booking)]);
-  else console.warn(`WhatsApp booking alert not sent for ${booking.ref}: Cloud API and approved template settings are missing.`);
+  else console.warn(`WhatsApp booking alert not sent for ${booking.ref}: missing ${whatsappMissing.join(', ')}.`);
   if (pushConfigured) deliveries.push(['staff push', sendStaffPushAlert(booking)]);
-  else console.warn(`Staff push alert not sent for ${booking.ref}: VAPID settings are missing.`);
   await Promise.all(deliveries.map(async ([channel, delivery]) => {
     try { await delivery; }
     catch (error) { console.error(`${channel} booking alert failed for ${booking.ref}:`, error); }
@@ -336,8 +339,47 @@ const auth = (req, res, next) => {
 
 app.get('/api/admin/notifications/config', auth, (req, res) => res.json({
   whatsappConfigured,
+  whatsappMissing,
+  whatsappAlertTo: WHATSAPP_ALERT_TO ? `+${WHATSAPP_ALERT_TO}` : null,
   pushConfigured,
-  pushPublicKey: pushConfigured ? VAPID_PUBLIC_KEY : null,
+  pushPublicKey: pushConfigured ? vapid.publicKey : null,
+  pushSource: vapid ? vapid.source : null,
+  subscribedPhones: store.listPushSubscriptions().length,
+}));
+// Lets staff confirm the alert channels without waiting for a real booking.
+app.post('/api/admin/notifications/test', auth, wrap(async (req, res) => {
+  const out = { push: { ok: false, message: '' }, whatsapp: { ok: false, message: '' } };
+  const subscriptions = store.listPushSubscriptions();
+  if (!subscriptions.length) {
+    out.push.message = 'Enable phone alerts on this phone first, then send a test again.';
+  } else {
+    try {
+      const result = await pushToStaff({ title: 'Test alert', body: 'Staff phone alerts are working.', tag: 'haribol-test', url: '/admin/' }, 'Test');
+      out.push = result.sent
+        ? { ok: true, message: `Test alert sent to ${result.sent} phone(s).` }
+        : { ok: false, message: 'The push service rejected the test alert. Turn phone alerts off and on again on this phone.' };
+    } catch (error) {
+      out.push.message = `Could not send the test alert: ${error.message}`;
+    }
+  }
+  if (!whatsappConfigured) {
+    out.whatsapp.message = whatsappMissing.length
+      ? `Add ${whatsappMissing.join(', ')} in Settings → Environment variables, then redeploy.`
+      : 'WHATSAPP_ALERT_TO must be the staff number with country code, e.g. 94771234567.';
+  } else {
+    try {
+      await sendWhatsAppBookingAlert({
+        ref: 'TEST-ALERT', name: 'Haribol Square test', phone: 'Not provided', email: '', address: 'Test message from the staff app',
+        items: [{ roomNo: '1', type: 'single', ac: false }], roomNos: ['1'], bungalow: null,
+        checkIn: today(), checkInTime: '2:00 PM', checkOut: addDays(today(), 1), checkOutTime: '11:00 AM',
+        people: 1, total: 1000, advance: 0, advanceRequired: false,
+      });
+      out.whatsapp = { ok: true, message: 'Test WhatsApp message sent.' };
+    } catch (error) {
+      out.whatsapp.message = error.message;
+    }
+  }
+  res.json(out);
 }));
 app.post('/api/admin/notifications/subscribe', auth, wrap(async (req, res) => {
   if (!pushConfigured) throw fail(503, 'Staff phone notifications are not configured on the API');
