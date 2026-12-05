@@ -104,3 +104,13 @@ body{background:radial-gradient(ellipse at 92% 0%,rgba(223,187,112,.13),transpar
   .advance-dates{padding:16px}
 }
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}}
+.notif-actions{display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end}
+.notif-actions .b{white-space:nowrap}
+.notif-setup{margin:10px 0 16px;padding:16px 18px;border:1px solid #e8e1d6;border-radius:16px;background:var(--card)}
+.notif-setup h3{margin:0 0 8px;color:var(--green);font-size:1rem}
+.notif-setup p{margin:6px 0;font-size:.9rem;line-height:1.5}
+.notif-setup ul{margin:8px 0;padding-left:20px;font-size:.9rem;line-height:1.7}
+.notif-setup code{background:#f4f1e9;border:1px solid var(--line);border-radius:6px;padding:1px 5px;font-size:.85em}
+.notif-setup .muted,.muted{color:var(--mute)}
+.live-alert{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 14px;border-radius:12px;background:#eef7f0;border:1px solid #cfe6d6}
+@media(max-width:600px){.notif-actions{justify-content:stretch}.notif-actions .b{flex:1 1 100%}}
