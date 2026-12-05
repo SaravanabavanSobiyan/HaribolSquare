@@ -254,6 +254,37 @@ const json = async (method, url, body, token) => {
     check('short phone is rejected', (await json('GET', '/api/bookings/find?phone=123')).status === 400);
     check('cancelled booking still visible by phone', (await json('GET', '/api/bookings/find?phone=0771112233')).body.bookings.some((b) => b.ref === cancelRef && b.status === 'cancelled'));
 
+    console.log('walk-in room blocking');
+    const staffToken = (await json('POST', '/api/admin/login', { username: ADMIN.user, password: ADMIN.pass })).body?.token;
+    const wiIn = day(30);
+    const wiOut = day(32);
+    const wiAvail = await json('GET', `/api/availability?checkIn=${wiIn}&checkOut=${wiOut}`);
+    const wiRoom = wiAvail.body.rooms.find((r) => r.available).roomNo;
+    const noAuth = await json('POST', '/api/admin/walkins', { roomNos: [wiRoom], checkIn: wiIn, nights: 2 });
+    check('walk-in needs staff login', noAuth.status === 401, noAuth.body);
+    const walkin = await json('POST', '/api/admin/walkins', { roomNos: [wiRoom], checkIn: wiIn, nights: 2, guestName: 'Walk In Guest', phone: '0771112222' }, staffToken);
+    check('walk-in marked occupied', walkin.status === 201 && walkin.body?.status === 'active', walkin.body);
+    const afterWalkin = await json('GET', `/api/availability?checkIn=${wiIn}&checkOut=${wiOut}`);
+    const wiState = afterWalkin.body.rooms.find((r) => r.roomNo === wiRoom);
+    check('guest site shows the walk-in room as not available', wiState?.available === false && wiState?.blockedBy === 'walkin', wiState);
+    check('walk-in room leaves the available count',
+      afterWalkin.body.rooms.filter((r) => r.available).length === wiAvail.body.rooms.filter((r) => r.available).length - 1);
+    const clash = await json('POST', '/api/bookings', {
+      name: 'Late Guest', phone: '0773334444', address: 'Jaffna', checkIn: wiIn, checkOut: wiOut,
+      checkInTime: '14:00', checkOutTime: '11:00', people: 1,
+      items: [{ roomNo: wiRoom, type: 'single', ac: false }],
+    });
+    check('walk-in room refuses a guest booking', clash.status === 409, clash.body);
+    const later = await json('GET', `/api/availability?checkIn=${day(40)}&checkOut=${day(42)}`);
+    check('walk-in only blocks the nights they stay', later.body.rooms.find((r) => r.roomNo === wiRoom)?.available === true);
+    const board = await json('GET', '/api/admin/rooms', null, staffToken);
+    check('admin room board shows the walk-in guest', board.body.find((r) => r.roomNo === wiRoom)?.walkIn?.guestName === 'Walk In Guest');
+    const released = await json('PATCH', `/api/admin/walkins/${walkin.body._id}`, { action: 'end' }, staffToken);
+    check('walk-in released when the guest leaves', released.status === 200 && released.body?.status === 'ended', released.body);
+    const afterRelease = await json('GET', `/api/availability?checkIn=${wiIn}&checkOut=${wiOut}`);
+    check('released room is bookable again', afterRelease.body.rooms.find((r) => r.roomNo === wiRoom)?.available === true);
+    check('released room is marked for cleaning', board.body.find((r) => r.roomNo === wiRoom)?.housekeeping === 'ready');
+
     console.log('assistant');
     const chat = await json('POST', '/api/chat', { messages: [{ role: 'user', content: 'What is the check-in time?' }] });
     check('assistant answers from hotel facts', chat.status === 200 && /22:00/.test(chat.body?.reply || ''), chat.body);
