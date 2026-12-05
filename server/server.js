@@ -16,7 +16,8 @@ app.use(cors());
 app.use(express.json({ limit: '200kb' }));
 
 const ADMIN_USER = process.env.ADMIN_USER || 'haribol';
-const ADMIN_PASS = process.env.ADMIN_PASS || store.generatedAdminPassword();
+const ADMIN_PASS = process.env.ADMIN_PASS || 'Haribol@Square2026';
+if (!process.env.ADMIN_PASS) console.warn('ADMIN_PASS is not set: using the documented default staff password. Set ADMIN_PASS in Settings for a real password.');
 const JWT_SECRET = process.env.JWT_SECRET || store.generatedSecret();
 const WHATSAPP_ACCESS_TOKEN = process.env.WHATSAPP_ACCESS_TOKEN || '';
 const WHATSAPP_PHONE_NUMBER_ID = process.env.WHATSAPP_PHONE_NUMBER_ID || '';
