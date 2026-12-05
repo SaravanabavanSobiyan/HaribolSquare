@@ -229,7 +229,22 @@ const json = async (method, url, body, token) => {
     // number alone must return their booking (and its approved status).
     const byPhone = await json('GET', '/api/bookings/find?phone=0771234567');
     check('phone lookup returns the booking without a reference', byPhone.status === 200 && byPhone.body.bookings.some((b) => b.ref === booking.ref), byPhone.body);
-    check('phone lookup shows the approved status', byPhone.body.bookings.find((b) => b.ref === booking.ref)?.status === 'confirmed');
+    const staffRow = (await json('GET', '/api/admin/bookings', null, token)).body.find((b) => b.ref === booking.ref);
+    check('phone lookup shows the same status staff see', byPhone.body.bookings.find((b) => b.ref === booking.ref)?.status === staffRow.status);
+    // The reported bug: a booking approved by staff must be visible to the guest
+    // using only the phone number, on any device.
+    const okDates = await json('GET', `/api/availability?checkIn=${day(20)}&checkOut=${day(21)}`);
+    const okRoom = okDates.body.rooms.find((r) => r.available).roomNo;
+    const approved = await json('POST', '/api/bookings', {
+      name: 'Approved Guest', phone: '0779998877', email: 'ok@example.com', address: 'Jaffna',
+      checkIn: day(20), checkOut: day(21), checkInTime: '14:00', checkOutTime: '11:00', people: 1,
+      items: [{ roomNo: okRoom, type: 'single', ac: false }],
+    });
+    await json('PATCH', `/api/admin/bookings/${approved.body._id}`, { action: 'confirm' }, token);
+    const afterApproval = await json('GET', '/api/bookings/find?phone=0779998877');
+    const shown = afterApproval.body.bookings.find((b) => b.ref === approved.body.ref);
+    check('approved booking is visible by phone alone', !!shown && shown.status === 'confirmed', shown);
+    check('approved booking shows the full stay details', !!shown && shown.roomNos.length === 1 && shown.total > 0 && !!shown.name && !!shown.checkIn && !!shown.checkOut, shown);
     const intl = await json('GET', `/api/bookings/find?phone=${encodeURIComponent('+94 77 123 4567')}`);
     check('phone lookup tolerates +94 and spaces', intl.status === 200 && intl.body.bookings.some((b) => b.ref === booking.ref));
     const withRef = await json('GET', `/api/bookings/find?phone=0771234567&ref=${booking.ref}`);
