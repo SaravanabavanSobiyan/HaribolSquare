@@ -22,12 +22,14 @@ if (!process.env.ADMIN_PASS) console.warn('ADMIN_PASS is not set: using the docu
 const JWT_SECRET = process.env.JWT_SECRET || store.generatedSecret();
 const WHATSAPP_ACCESS_TOKEN = process.env.WHATSAPP_ACCESS_TOKEN || '';
 const WHATSAPP_PHONE_NUMBER_ID = process.env.WHATSAPP_PHONE_NUMBER_ID || '';
-const WHATSAPP_ALERT_TO = String(process.env.WHATSAPP_ALERT_TO || '').replace(/\D/g, '');
+// Every booking alert goes to the hotel WhatsApp number 076 666 7484 (+94 76 666 7484).
+// WHATSAPP_ALERT_TO only overrides that default.
+const WHATSAPP_ALERT_TO = String(process.env.WHATSAPP_ALERT_TO || '94766667484').replace(/\D/g, '');
 const WHATSAPP_BOOKING_TEMPLATE = process.env.WHATSAPP_BOOKING_TEMPLATE || '';
 const WHATSAPP_TEMPLATE_LANGUAGE = process.env.WHATSAPP_TEMPLATE_LANGUAGE || 'en_US';
 const WHATSAPP_GRAPH_API_VERSION = process.env.WHATSAPP_GRAPH_API_VERSION || 'v23.0';
-// Names only: the staff app lists exactly what is still missing.
-const WHATSAPP_REQUIRED = ['WHATSAPP_ACCESS_TOKEN', 'WHATSAPP_PHONE_NUMBER_ID', 'WHATSAPP_ALERT_TO', 'WHATSAPP_BOOKING_TEMPLATE'];
+// Names only: the alert number is already set, so sending needs just these three.
+const WHATSAPP_REQUIRED = ['WHATSAPP_ACCESS_TOKEN', 'WHATSAPP_PHONE_NUMBER_ID', 'WHATSAPP_BOOKING_TEMPLATE'];
 const whatsappMissing = WHATSAPP_REQUIRED.filter((name) => !String(process.env[name] || '').trim());
 const whatsappConfigured = whatsappMissing.length === 0 && WHATSAPP_ALERT_TO.length >= 8;
 
@@ -364,8 +366,8 @@ app.post('/api/admin/notifications/test', auth, wrap(async (req, res) => {
   }
   if (!whatsappConfigured) {
     out.whatsapp.message = whatsappMissing.length
-      ? `Add ${whatsappMissing.join(', ')} in Settings → Environment variables, then redeploy.`
-      : 'WHATSAPP_ALERT_TO must be the staff number with country code, e.g. 94771234567.';
+      ? `Add ${whatsappMissing.join(', ')} in Settings → Environment variables, then redeploy to send WhatsApp alerts to +${WHATSAPP_ALERT_TO} automatically.`
+      : 'WhatsApp sending could not start on the API.';
   } else {
     try {
       await sendWhatsAppBookingAlert({
