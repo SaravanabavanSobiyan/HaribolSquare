@@ -129,6 +129,15 @@ const json = async (method, url, body, token) => {
     console.log('staff workflow');
     const wrongLogin = await json('POST', '/api/admin/login', { username: 'staff', password: 'nope' });
     check('wrong password rejected', wrongLogin.status === 401);
+    // Credentials are often pasted with a trailing space or newline.
+    const padded = await json('POST', '/api/admin/login', { username: `  ${ADMIN.user}  `, password: `${ADMIN.pass}   ` });
+    check('login tolerates pasted whitespace', padded.status === 200 && !!padded.body?.token, padded.body);
+    const upper = await json('POST', '/api/admin/login', { username: ADMIN.user.toUpperCase(), password: ADMIN.pass });
+    check('username is case-insensitive', upper.status === 200 && !!upper.body?.token);
+    const blank = await json('POST', '/api/admin/login', { username: '   ', password: '   ' });
+    check('blank credentials rejected', blank.status === 401);
+    const wrongUser = await json('POST', '/api/admin/login', { username: 'notstaff', password: ADMIN.pass });
+    check('unknown username rejected', wrongUser.status === 401);
     const login = await json('POST', '/api/admin/login', { username: ADMIN.user, password: ADMIN.pass });
     check('staff login returns token', login.status === 200 && !!login.body?.token);
     const token = login.body.token;
