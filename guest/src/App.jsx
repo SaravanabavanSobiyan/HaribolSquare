@@ -388,7 +388,6 @@ function MenuCarousel({ onZoom }) {
             <span className="menu-story-mark" aria-hidden="true">✦</span>
             <p className="menu-story-label">A little something delicious</p>
             <h3>Good food belongs in every good stay.</h3>
-            <p>Browse the pages at your own pace. The menu turns automatically, or take control with a swipe or the page buttons.</p>
           </div>
           <div className="menu-viewer">
             <div
