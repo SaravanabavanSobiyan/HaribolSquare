@@ -113,4 +113,8 @@ body{background:radial-gradient(ellipse at 92% 0%,rgba(223,187,112,.13),transpar
 .notif-setup code{background:#f4f1e9;border:1px solid var(--line);border-radius:6px;padding:1px 5px;font-size:.85em}
 .notif-setup .muted,.muted{color:var(--mute)}
 .live-alert{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 14px;border-radius:12px;background:#eef7f0;border:1px solid #cfe6d6}
+.new-booking-alert{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:0 0 14px;padding:14px 16px;border-radius:14px;border:1px solid #cfe6d6;background:#eef7f0;box-shadow:0 8px 20px rgba(31,61,43,.08)}
+.new-booking-alert b{display:block;color:var(--green);font-size:.95rem}
+.new-booking-alert span{display:block;margin-top:3px;font-size:.85rem;color:#4a4a4a}
+.new-booking-alert a.b{text-decoration:none}
 @media(max-width:600px){.notif-actions{justify-content:stretch}.notif-actions .b{flex:1 1 100%}}
