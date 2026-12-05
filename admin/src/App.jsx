@@ -197,9 +197,12 @@ function Dashboard({ token, logout, canInstall, installApp }) {
       prevToApprove.current = s.toApprove;
       setSum(s); setRooms(r);
       if (bookings) {
-        if (seenRefs.current) {
-          const fresh = bookings.find((b) => !seenRefs.current.has(b.ref));
-          if (fresh) setNewBooking(fresh);
+        if (tab === 'approve' && bookings[0]) {
+          if (!seenRefs.current) setNewBooking(bookings[0]);
+          else {
+            const fresh = bookings.find((b) => !seenRefs.current.has(b.ref));
+            if (fresh) setNewBooking(fresh);
+          }
         }
         seenRefs.current = new Set(bookings.map((b) => b.ref));
         setList(bookings);
