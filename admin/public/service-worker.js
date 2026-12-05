@@ -7,16 +7,16 @@ self.addEventListener('push', (event) => {
   }
   event.waitUntil(self.registration.showNotification(payload.title || 'New booking request', {
     body: payload.body || 'Open the staff app to review the new request.',
-    icon: '/icon-192.png',
-    badge: '/favicon.png',
+    icon: '/admin/icon-192.png',
+    badge: '/admin/favicon.png',
     tag: payload.tag || 'haribol-booking',
-    data: { url: payload.url || '/' },
+    data: { url: payload.url || '/admin/' },
   }));
 });
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const requestedUrl = new URL(event.notification.data?.url || '/', self.location.origin);
+  const requestedUrl = new URL(event.notification.data?.url || '/admin/', self.location.origin);
   const target = requestedUrl.origin === self.location.origin ? requestedUrl.href : self.location.origin;
   event.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
     const client = clients.find((item) => new URL(item.url).origin === self.location.origin);
