@@ -896,7 +896,7 @@ function MyBookings({ version, onOpen }) {
       <p className="muted">Bookings made on this device stay here with their live status — no login needed. When our staff approve or cancel a booking, it updates here.</p>
       {err && <p className="err" role="alert">{err}</p>}
       {loading && !rows.length && <p className="muted">Checking your bookings…</p>}
-      {!loading && !rows.length && <p className="muted">No booking is saved on this device yet. Use “Find my booking” below with the phone number you booked with.</p>}}
+      {!loading && !rows.length && <p className="muted">{'No booking is saved on this device yet. Use “Find my booking” below with the phone number you booked with.'}</p>}}
       {rows.map((b) => (
         <article key={b.ref} className={'mybooking s-' + b.status}>
           <header>
