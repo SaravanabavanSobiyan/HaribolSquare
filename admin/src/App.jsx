@@ -39,6 +39,40 @@ const vapidKeyBytes = (key) => {
   return Uint8Array.from(window.atob(base64), (char) => char.charCodeAt(0));
 };
 
+const isIos = () => /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const isStandalone = () => window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+
+// pushManager.subscribe() throws "Subscription failed - no active Service Worker"
+// when it runs before the worker has finished activating, so always wait for
+// the worker state to become "activated" first.
+function waitForActivation(registration, timeoutMs = 20000) {
+  if (registration.active) return Promise.resolve(registration);
+  const worker = registration.installing || registration.waiting;
+  if (!worker) return Promise.resolve(registration);
+  return new Promise((resolve, reject) => {
+    const finish = (fn, value) => { clearTimeout(timer); worker.removeEventListener('statechange', onState); fn(value); };
+    const timer = setTimeout(() => finish(reject, new Error('The alert worker is still starting. Close other staff app tabs, then tap retry.')), timeoutMs);
+    function onState() {
+      if (worker.state === 'activated') finish(resolve, registration);
+      else if (worker.state === 'redundant') finish(reject, new Error('The alert worker could not start on this phone. Reload the staff app and tap retry.'));
+    }
+    worker.addEventListener('statechange', onState);
+    onState();
+  });
+}
+
+async function ensureAlertWorker() {
+  if (!window.isSecureContext || !('serviceWorker' in navigator)) {
+    throw new Error('This browser cannot run the alert worker. Open the staff app over HTTPS in Chrome, Edge or Safari.');
+  }
+  let registration = await navigator.serviceWorker.getRegistration(BASE);
+  if (!registration) registration = await navigator.serviceWorker.register(BASE + 'service-worker.js', { scope: BASE });
+  registration = await waitForActivation(registration);
+  if (!registration.active) registration = await navigator.serviceWorker.ready;
+  if (!registration.active) throw new Error('The alert worker is not active yet. Close other staff app tabs, then tap retry.');
+  return registration;
+}
+
 function useApi(token, onAuthFail) {
   return useCallback(async (path, method = 'GET', body) => {
     const r = await fetch(API + path, { method, headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token }, body: body ? JSON.stringify(body) : undefined });
@@ -176,8 +210,10 @@ function Dashboard({ token, logout, canInstall, installApp }) {
           return;
         }
         if (Notification.permission === 'denied') { setPushStatus('denied'); return; }
-        const registration = await navigator.serviceWorker.getRegistration(BASE);
-        const subscription = registration && await registration.pushManager.getSubscription();
+        // Register early so the worker is already active when staff tap the button.
+        let registration = null;
+        try { registration = await ensureAlertWorker(); } catch { registration = await navigator.serviceWorker.getRegistration(BASE); }
+        const subscription = registration && registration.active ? await registration.pushManager.getSubscription() : null;
         if (active) setPushStatus(subscription ? 'enabled' : config.pushConfigured ? 'off' : 'not-configured');
       } catch (e) {
         if (active) {
@@ -195,13 +231,14 @@ function Dashboard({ token, logout, canInstall, installApp }) {
     setPushMessage('');
     try {
       const config = notificationConfig || await api('/api/admin/notifications/config');
-      if (!config.pushConfigured || !config.pushPublicKey) throw new Error('Phone alerts are not configured on the API. Add VAPID keys, then reload this app.');
+      if (!config.pushConfigured || !config.pushPublicKey) throw new Error('Phone alerts are not available on this server yet. Reload after the next deployment.');
+      if (isIos() && !isStandalone()) throw new Error('On iPhone, first add the staff app to your Home Screen (Share → Add to Home Screen), then open it from there and enable phone alerts.');
       const permission = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission();
       if (permission !== 'granted') {
         setPushStatus(permission === 'denied' ? 'denied' : 'off');
         throw new Error(permission === 'denied' ? 'Notifications are blocked. Allow them in this phone’s browser settings.' : 'Allow notifications to receive new booking alerts.');
       }
-      const registration = await navigator.serviceWorker.register(BASE + 'service-worker.js', { scope: BASE });
+      const registration = await ensureAlertWorker();
       let subscription = await registration.pushManager.getSubscription();
       if (!subscription) {
         subscription = await registration.pushManager.subscribe({
@@ -224,7 +261,7 @@ function Dashboard({ token, logout, canInstall, installApp }) {
     setPushMessage('');
     try {
       const registration = await navigator.serviceWorker.getRegistration(BASE);
-      const subscription = registration && await registration.pushManager.getSubscription();
+      const subscription = registration && registration.active ? await registration.pushManager.getSubscription() : null;
       if (subscription) {
         await api('/api/admin/notifications/subscribe', 'DELETE', { endpoint: subscription.endpoint });
         await subscription.unsubscribe();
@@ -266,16 +303,20 @@ function Dashboard({ token, logout, canInstall, installApp }) {
   };
   const pushUnavailable = ['checking', 'denied', 'unsupported'].includes(pushStatus);
   const waState = notificationConfig
-    ? notificationConfig.whatsappConfigured ? `on (${notificationConfig.whatsappAlertTo || 'staff number'})` : 'not set up'
+    ? notificationConfig.whatsappConfigured ? `on (${notificationConfig.whatsappAlertTo || 'staff number'})` : 'optional, not connected'
     : 'checking…';
   const notificationHelp = pushStatus === 'not-configured'
-    ? 'Phone alerts are not available on this server. Enable them again after the next deployment.'
+    ? 'Phone alerts are not available on this server yet. They switch on after the next deployment.'
     : pushStatus === 'denied'
-      ? 'Allow notifications in this phone’s browser settings.'
+      ? 'Allow notifications for this site in the phone’s browser settings, then tap retry.'
       : pushStatus === 'unsupported'
-        ? 'Install/open the staff app in a browser that supports notifications over HTTPS.'
+        ? 'Open the staff app in Chrome, Edge or Safari over HTTPS to get phone alerts.'
+      : pushStatus === 'error'
+        ? 'Phone alerts could not start on this phone. Tap retry; if it fails again, close other staff tabs and reload.'
+      : isIos() && !isStandalone()
+        ? 'On iPhone: add this page to your Home Screen first (Share → Add to Home Screen), then open it from there and enable phone alerts.'
         : notificationConfig && !notificationConfig.whatsappConfigured
-          ? 'Phone alerts work now. WhatsApp alerts need your own Meta Cloud API account — open WhatsApp setup for the exact steps.'
+          ? 'Phone alerts work without any setup. WhatsApp sending needs your own Meta WhatsApp Business account — open WhatsApp setup for the exact steps.'
           : '';
   return (
     <div className="app">
