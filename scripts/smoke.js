@@ -283,7 +283,8 @@ const json = async (method, url, body, token) => {
     check('walk-in released when the guest leaves', released.status === 200 && released.body?.status === 'ended', released.body);
     const afterRelease = await json('GET', `/api/availability?checkIn=${wiIn}&checkOut=${wiOut}`);
     check('released room is bookable again', afterRelease.body.rooms.find((r) => r.roomNo === wiRoom)?.available === true);
-    check('released room is marked for cleaning', board.body.find((r) => r.roomNo === wiRoom)?.housekeeping === 'ready');
+    const boardAfter = await json('GET', '/api/admin/rooms', null, staffToken);
+    check('released room is marked for cleaning', boardAfter.body.find((r) => r.roomNo === wiRoom)?.housekeeping === 'dirty');
 
     console.log('assistant');
     const chat = await json('POST', '/api/chat', { messages: [{ role: 'user', content: 'What is the check-in time?' }] });
