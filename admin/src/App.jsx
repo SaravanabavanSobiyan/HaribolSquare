@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 
 const API = import.meta.env.VITE_API_URL || '';
+const BASE = import.meta.env.BASE_URL || '/';
 const rs = (n) => 'Rs ' + Number(n || 0).toLocaleString('en-LK');
 const fmt = (d) => new Date(d + 'T00:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
 const fmtFull = (d) => new Date(d + 'T00:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
@@ -66,7 +67,7 @@ function Login({ onLogin, canInstall, installApp }) {
   return (
     <div className="login">
       <form onSubmit={go}>
-        <img className="login-logo" src="/logo.png" alt="Haribol Square" />
+        <img className="login-logo" src={BASE + 'logo.png'} alt="Haribol Square" />
         <p className="login-subtitle">Staff sign in</p>
         <input required placeholder="Username" autoComplete="username" value={f.username} onChange={(e) => setF({ ...f, username: e.target.value })} />
         <input required type="password" placeholder="Password" autoComplete="current-password" value={f.password} onChange={(e) => setF({ ...f, password: e.target.value })} />
@@ -119,7 +120,7 @@ function Dashboard({ token, logout, canInstall, installApp }) {
           return;
         }
         if (Notification.permission === 'denied') { setPushStatus('denied'); return; }
-        const registration = await navigator.serviceWorker.getRegistration('/');
+        const registration = await navigator.serviceWorker.getRegistration(BASE);
         const subscription = registration && await registration.pushManager.getSubscription();
         if (active) setPushStatus(subscription ? 'enabled' : config.pushConfigured ? 'off' : 'not-configured');
       } catch (e) {
@@ -144,7 +145,7 @@ function Dashboard({ token, logout, canInstall, installApp }) {
         setPushStatus(permission === 'denied' ? 'denied' : 'off');
         throw new Error(permission === 'denied' ? 'Notifications are blocked. Allow them in this phone’s browser settings.' : 'Allow notifications to receive new booking alerts.');
       }
-      const registration = await navigator.serviceWorker.register('/service-worker.js');
+      const registration = await navigator.serviceWorker.register(BASE + 'service-worker.js', { scope: BASE });
       let subscription = await registration.pushManager.getSubscription();
       if (!subscription) {
         subscription = await registration.pushManager.subscribe({
@@ -166,7 +167,7 @@ function Dashboard({ token, logout, canInstall, installApp }) {
     setPushBusy(true);
     setPushMessage('');
     try {
-      const registration = await navigator.serviceWorker.getRegistration('/');
+      const registration = await navigator.serviceWorker.getRegistration(BASE);
       const subscription = registration && await registration.pushManager.getSubscription();
       if (subscription) {
         await api('/api/admin/notifications/subscribe', 'DELETE', { endpoint: subscription.endpoint });
@@ -208,7 +209,7 @@ function Dashboard({ token, logout, canInstall, installApp }) {
   return (
     <div className="app">
       <header>
-        <img className="staff-logo" src="/logo.png" alt="Haribol Square" />
+        <img className="staff-logo" src={BASE + 'logo.png'} alt="Haribol Square" />
         <span className="live-state" aria-live="polite">{lastUpdated ? `Live · updated ${lastUpdated.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : 'Connecting…'}</span>
         {canInstall && <button className="b install-btn" onClick={installApp}>Install app</button>}
         <button className="b line" onClick={logout}>Sign out</button>
