@@ -224,6 +224,21 @@ const json = async (method, url, body, token) => {
     check('cancelled booking cannot be cancelled again', (await json('POST', `/api/bookings/${cancelRef}/cancel-request`, { phone: '0771112233' })).status === 400);
     check('cancel request needs the booking phone', (await json('POST', `/api/bookings/${cancelRef}/cancel-request`, { phone: '0700000000' })).status === 404);
 
+    console.log('find my booking by phone');
+    // A guest may have no reference and may be on another device, so the phone
+    // number alone must return their booking (and its approved status).
+    const byPhone = await json('GET', '/api/bookings/find?phone=0771234567');
+    check('phone lookup returns the booking without a reference', byPhone.status === 200 && byPhone.body.bookings.some((b) => b.ref === booking.ref), byPhone.body);
+    check('phone lookup shows the approved status', byPhone.body.bookings.find((b) => b.ref === booking.ref)?.status === 'confirmed');
+    const intl = await json('GET', `/api/bookings/find?phone=${encodeURIComponent('+94 77 123 4567')}`);
+    check('phone lookup tolerates +94 and spaces', intl.status === 200 && intl.body.bookings.some((b) => b.ref === booking.ref));
+    const withRef = await json('GET', `/api/bookings/find?phone=0771234567&ref=${booking.ref}`);
+    check('phone lookup can narrow to one reference', withRef.body.bookings.length === 1 && withRef.body.bookings[0].ref === booking.ref);
+    check('phone lookup hides staff notes', !('staffNote' in (byPhone.body.bookings[0] || {})));
+    check('unknown phone finds nothing', (await json('GET', '/api/bookings/find?phone=0700000000')).body.bookings.length === 0);
+    check('short phone is rejected', (await json('GET', '/api/bookings/find?phone=123')).status === 400);
+    check('cancelled booking still visible by phone', (await json('GET', '/api/bookings/find?phone=0771112233')).body.bookings.some((b) => b.ref === cancelRef && b.status === 'cancelled'));
+
     console.log('assistant');
     const chat = await json('POST', '/api/chat', { messages: [{ role: 'user', content: 'What is the check-in time?' }] });
     check('assistant answers from hotel facts', chat.status === 200 && /22:00/.test(chat.body?.reply || ''), chat.body);
