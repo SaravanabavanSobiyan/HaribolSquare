@@ -280,7 +280,9 @@ function Dashboard({ token, logout, canInstall, installApp }) {
       const result = await api('/api/admin/notifications/test', 'POST', {});
       const parts = [];
       if (result.push) parts.push(`Phone: ${result.push.ok ? 'test sent' : result.push.message}`);
-      if (result.whatsapp) parts.push(`WhatsApp: ${result.whatsapp.ok ? 'test sent' : result.whatsapp.message}`);
+      // Only mention WhatsApp when it is actually connected; otherwise it is an
+      // optional extra and must not read like a failed setup step.
+      if (result.whatsapp && notificationConfig?.whatsappConfigured) parts.push(`WhatsApp: ${result.whatsapp.ok ? 'test sent' : result.whatsapp.message}`);
       setTestMessage(parts.join(' · '));
     } catch (e) { setTestMessage(e.message); } finally { setTestBusy(false); }
   }
@@ -302,9 +304,7 @@ function Dashboard({ token, logout, canInstall, installApp }) {
     error: 'Retry phone alerts',
   };
   const pushUnavailable = ['checking', 'denied', 'unsupported'].includes(pushStatus);
-  const waState = notificationConfig
-    ? notificationConfig.whatsappConfigured ? `on (${notificationConfig.whatsappAlertTo || 'staff number'})` : 'optional, not connected'
-    : 'checking…';
+  const waState = notificationConfig?.whatsappConfigured ? `on (${notificationConfig.whatsappAlertTo || 'staff number'})` : '';
   const notificationHelp = pushStatus === 'not-configured'
     ? 'Phone alerts are not available on this server yet. They switch on after the next deployment.'
     : pushStatus === 'denied'
@@ -315,9 +315,7 @@ function Dashboard({ token, logout, canInstall, installApp }) {
         ? 'Phone alerts could not start on this phone. Tap retry; if it fails again, close other staff tabs and reload.'
       : isIos() && !isStandalone()
         ? 'On iPhone: add this page to your Home Screen first (Share → Add to Home Screen), then open it from there and enable phone alerts.'
-        : notificationConfig && !notificationConfig.whatsappConfigured
-          ? 'Phone alerts work without any setup. WhatsApp sending needs your own Meta WhatsApp Business account — open WhatsApp setup for the exact steps.'
-          : '';
+        : '';
   return (
     <div className="app">
       <header>
@@ -329,7 +327,7 @@ function Dashboard({ token, logout, canInstall, installApp }) {
       <section className="notification-tools" aria-label="Booking notifications">
         <div>
           <b>New booking alerts</b>
-          <span>This phone: {pushStatus === 'enabled' ? 'on' : pushStatus === 'off' ? 'off' : pushStatus.replace('-', ' ')} · WhatsApp: {waState}</span>
+          <span>This phone: {pushStatus === 'enabled' ? 'on' : pushStatus === 'off' ? 'off' : pushStatus.replace('-', ' ')}{waState ? ` · WhatsApp: ${waState}` : ''}</span>
           {notificationHelp && <small>{notificationHelp}</small>}
         </div>
         <div className="notif-actions">
@@ -340,7 +338,7 @@ function Dashboard({ token, logout, canInstall, installApp }) {
             {testBusy ? 'Sending…' : 'Send test alert'}
           </button>
           <button className="b line" onClick={() => setShowWa((v) => !v)} aria-expanded={showWa}>
-            {showWa ? 'Hide WhatsApp setup' : 'WhatsApp setup'}
+            {showWa ? 'Hide WhatsApp' : notificationConfig?.whatsappConfigured ? 'WhatsApp: on' : 'WhatsApp (optional)'}
           </button>
         </div>
       </section>
@@ -359,15 +357,17 @@ function Dashboard({ token, logout, canInstall, installApp }) {
             <p>WhatsApp alerts are on. Every new request is sent to {notificationConfig.whatsappAlertTo}.</p>
           ) : (
             <>
-              <p>WhatsApp messages can only be sent from your own Meta WhatsApp Business account. Add these names in <b>Settings → Environment variables</b>, then redeploy:</p>
-              <ul>
-                <li><code>WHATSAPP_ACCESS_TOKEN</code> — permanent token from your Meta app</li>
-                <li><code>WHATSAPP_PHONE_NUMBER_ID</code> — the business number’s ID</li>
-                <li><code>WHATSAPP_ALERT_TO</code> — staff number with country code, e.g. 94771234567</li>
-                <li><code>WHATSAPP_BOOKING_TEMPLATE</code> — an approved template with 11 body variables</li>
-              </ul>
-              {notificationConfig?.whatsappMissing?.length > 0 && <p className="muted">Still missing: {notificationConfig.whatsappMissing.join(', ')}</p>}
-              <p className="muted">Until then, phone alerts above still work, and <b>Send on WhatsApp</b> on any request opens WhatsApp with the full alert ready to forward.</p>
+              <p><b>Nothing is missing here.</b> A new request already alerts this phone, and every request card has <b>Send on WhatsApp</b>, which opens WhatsApp with the full alert written out and ready to send — that works today with no account and no keys.</p>
+              <p className="muted">Sending from the app without a tap is optional and would need your own Meta WhatsApp Business account (free to create). Only if you want that, add these in <b>Settings → Environment variables</b> and redeploy:</p>
+              <details>
+                <summary>Show the optional Meta values</summary>
+                <ul>
+                  <li><code>WHATSAPP_ACCESS_TOKEN</code> — permanent token from your Meta app</li>
+                  <li><code>WHATSAPP_PHONE_NUMBER_ID</code> — the business number’s ID</li>
+                  <li><code>WHATSAPP_ALERT_TO</code> — staff number with country code, e.g. 94771234567</li>
+                  <li><code>WHATSAPP_BOOKING_TEMPLATE</code> — an approved template with 11 body variables</li>
+                </ul>
+              </details>
             </>
           )}
         </section>
