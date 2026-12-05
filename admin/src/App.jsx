@@ -171,6 +171,8 @@ function Dashboard({ token, logout, canInstall, installApp }) {
   const [list, setList] = useState([]);
   const [rooms, setRooms] = useState([]);
   const [advanceDates, setAdvanceDates] = useState([]);
+  const [occupy, setOccupy] = useState(null);
+  const [occupyForm, setOccupyForm] = useState({ nights: '1', name: '', phone: '' });
   const [msg, setMsg] = useState('');
   const [lastUpdated, setLastUpdated] = useState(null);
   const [notificationConfig, setNotificationConfig] = useState(null);
@@ -315,6 +317,27 @@ function Dashboard({ token, logout, canInstall, installApp }) {
   }
   async function hk(roomNo, housekeeping) { try { await api('/api/admin/rooms/' + roomNo, 'PATCH', { housekeeping }); load(); } catch (e) { setMsg(e.message); } }
 
+  // A guest who turns up and takes the room without booking: hold it for those nights.
+  async function occupyRoom(roomNo) {
+    try {
+      await api('/api/admin/walkins', 'POST', {
+        roomNos: [roomNo],
+        checkIn: sum?.today,
+        nights: Number(occupyForm.nights) || 1,
+        guestName: occupyForm.name,
+        phone: occupyForm.phone,
+      });
+      setOccupy(null);
+      setOccupyForm({ nights: '1', name: '', phone: '' });
+      setMsg('');
+      load();
+    } catch (e) { setMsg(e.message); }
+  }
+  async function releaseRoom(walkIn) {
+    if (!confirm(`Mark room ${walkIn.roomNos.join(', ')} free? The walk-in guest has left.`)) return;
+    try { await api('/api/admin/walkins/' + walkIn._id, 'PATCH', { action: 'end' }); setMsg(''); load(); } catch (e) { setMsg(e.message); }
+  }
+
   const TABS = [['approve', 'To approve', sum?.toApprove], ['cancel', 'Cancel requests', sum?.cancelRequests], ['arrivals', 'Arrivals', sum?.arrivals], ['inhouse', 'In house', sum?.inHouse], ['upcoming', 'Confirmed'], ['past', 'History'], ['rooms', 'Rooms', sum?.dirty], ['busyDates', 'Advance dates']];
   const pushLabels = {
     checking: 'Checking alerts…',
@@ -386,20 +409,53 @@ function Dashboard({ token, logout, canInstall, installApp }) {
       {msg && <p className="err" role="alert">{msg}</p>}
 
       {tab === 'rooms' ? (
-        <div className="rgrid">
-          {rooms.map((r) => (
-            <div key={r.roomNo} className={'rc ' + r.housekeeping}>
-              <h3>{r.roomNo}<small>{r.bungalow}</small></h3>
-              <p>{r.occupant ? `Guest: ${r.occupant.name} (out ${fmt(r.occupant.checkOut)})` : 'Empty'}</p>
-              <p className="st">{r.housekeeping === 'ready' ? 'Clean and ready' : r.housekeeping === 'dirty' ? 'Needs cleaning' : 'Maintenance'}</p>
-              <div className="acts">
-                {r.housekeeping !== 'ready' && <button className="b green" onClick={() => hk(r.roomNo, 'ready')}>Mark cleaned, ready</button>}
-                {r.housekeeping === 'ready' && !r.occupant && <button className="b line" onClick={() => hk(r.roomNo, 'dirty')}>Needs cleaning</button>}
-                {r.housekeeping !== 'maintenance' && !r.occupant && <button className="b line" onClick={() => hk(r.roomNo, 'maintenance')}>Maintenance</button>}
-              </div>
-            </div>
-          ))}
-        </div>
+        <>
+          <p className="walkin-intro">
+            Guest taking a room at the desk without a booking? Mark the room occupied here — the guest site
+            stops offering it for those nights straight away.
+          </p>
+          <div className="rgrid">
+            {rooms.map((r) => {
+              const walkIn = r.walkIn;
+              const busyWith = r.occupant || walkIn;
+              return (
+                <div key={r.roomNo} className={'rc ' + r.housekeeping + (busyWith ? ' taken' : '')}>
+                  <h3>{r.roomNo}<small>{r.bungalow}</small></h3>
+                  <p>{r.occupant
+                    ? `Guest: ${r.occupant.name} (out ${fmt(r.occupant.checkOut)})`
+                    : walkIn
+                      ? `Walk-in: ${walkIn.guestName || 'direct guest'} (out ${fmt(walkIn.checkOut)})`
+                      : 'Empty'}</p>
+                  <p className="st">{r.housekeeping === 'ready' ? 'Clean and ready' : r.housekeeping === 'dirty' ? 'Needs cleaning' : 'Maintenance'}</p>
+                  {occupy === r.roomNo && (
+                    <div className="occ">
+                      <label>Nights
+                        <select value={occupyForm.nights} onChange={(e) => setOccupyForm({ ...occupyForm, nights: e.target.value })}>
+                          {[1, 2, 3, 4, 5, 6, 7, 10, 14].map((n) => <option key={n} value={n}>{n}</option>)}
+                        </select>
+                      </label>
+                      <label>Guest name<input value={occupyForm.name} onChange={(e) => setOccupyForm({ ...occupyForm, name: e.target.value })} placeholder="Optional" /></label>
+                      <label>Phone<input value={occupyForm.phone} onChange={(e) => setOccupyForm({ ...occupyForm, phone: e.target.value })} placeholder="Optional" /></label>
+                      <div className="acts">
+                        <button className="b green" onClick={() => occupyRoom(r.roomNo)}>Mark occupied</button>
+                        <button className="b line" onClick={() => setOccupy(null)}>Cancel</button>
+                      </div>
+                    </div>
+                  )}
+                  <div className="acts">
+                    {r.housekeeping !== 'ready' && <button className="b green" onClick={() => hk(r.roomNo, 'ready')}>Mark cleaned, ready</button>}
+                    {walkIn && !r.occupant && <button className="b green" onClick={() => releaseRoom(walkIn)}>Guest left, room free</button>}
+                    {!busyWith && r.housekeeping !== 'maintenance' && occupy !== r.roomNo && (
+                      <button className="b line" onClick={() => { setOccupy(r.roomNo); setOccupyForm({ nights: '1', name: '', phone: '' }); }}>Walk-in guest</button>
+                    )}
+                    {r.housekeeping === 'ready' && !busyWith && <button className="b line" onClick={() => hk(r.roomNo, 'dirty')}>Needs cleaning</button>}
+                    {r.housekeeping !== 'maintenance' && !busyWith && <button className="b line" onClick={() => hk(r.roomNo, 'maintenance')}>Maintenance</button>}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </>
       ) : tab === 'busyDates' ? (
         <AdvanceDates dates={advanceDates} api={api} refresh={load} onError={setMsg} today={sum?.today} />
       ) : (
