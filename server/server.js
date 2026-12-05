@@ -283,6 +283,27 @@ app.post('/api/bookings/:ref/payment', wrap(async (req, res) => {
   res.json(publicBooking(booking));
 }));
 
+// Guests ask to cancel from the guest site; staff decide in the staff app. A
+// cancellation never blocks the request, but an advance that was already paid is
+// not refunded, so the guest is warned before the request is sent.
+app.post('/api/bookings/:ref/cancel-request', wrap(async (req, res) => {
+  const booking = findOwn(req.params.ref, req.body.phone);
+  if (booking.status === 'cancel_requested') return res.json(publicBooking(booking));
+  if (!['pending', 'payment_submitted', 'confirmed'].includes(booking.status))
+    throw fail(400, booking.status === 'cancelled'
+      ? 'This booking is already cancelled'
+      : 'This booking can no longer be cancelled online. Please call us.');
+  booking.previousStatus = booking.status;
+  booking.status = 'cancel_requested';
+  booking.cancelRequest = {
+    reason: String(req.body.reason || '').slice(0, 300),
+    at: new Date().toISOString(),
+    advanceForfeited: Number(booking.paidAmount || booking.payment?.amount || 0),
+  };
+  store.touchBooking(booking);
+  res.json(publicBooking(booking));
+}));
+
 // ---------- AI assistant ----------
 function knowledge() {
   const from = today();
@@ -431,6 +452,7 @@ app.get('/api/admin/summary', auth, wrap(async (req, res) => {
     departures: count((b) => b.status === 'checked_in' && b.checkOut <= t),
     inHouse: count((b) => b.status === 'checked_in'),
     toApprove: count((b) => ['pending', 'payment_submitted'].includes(b.status)),
+    cancelRequests: count((b) => b.status === 'cancel_requested'),
     dirty: store.listRooms().filter((r) => r.housekeeping === 'dirty').length,
   });
 }));
@@ -441,6 +463,7 @@ app.get('/api/admin/bookings', auth, wrap(async (req, res) => {
   const bookings = store.listBookings();
   let list;
   if (filter === 'approve') list = bookings.filter((b) => ['pending', 'payment_submitted'].includes(b.status));
+  else if (filter === 'cancel') list = bookings.filter((b) => b.status === 'cancel_requested');
   else if (filter === 'arrivals') list = bookings.filter((b) => b.status === 'confirmed' && b.checkIn <= t);
   else if (filter === 'inhouse') list = bookings.filter((b) => b.status === 'checked_in');
   else if (filter === 'upcoming') list = bookings.filter((b) => b.status === 'confirmed');
@@ -470,7 +493,23 @@ app.patch('/api/admin/bookings/:id', auth, wrap(async (req, res) => {
     booking.status = 'confirmed';
     booking.paidAmount = confirmedPaid;
   } else if (action === 'reject') { need('pending', 'payment_submitted'); booking.status = 'rejected'; }
-  else if (action === 'cancel') { need('pending', 'payment_submitted', 'confirmed'); booking.status = 'cancelled'; }
+  else if (action === 'cancel' || action === 'approve_cancel') {
+    need(...(action === 'approve_cancel' ? ['cancel_requested'] : ['pending', 'payment_submitted', 'confirmed', 'cancel_requested']));
+    // Advance payments are not refunded, so keep a record of what is kept.
+    booking.advanceForfeited = Number(booking.paidAmount || booking.payment?.amount || 0);
+    booking.refundDue = 0;
+    booking.status = 'cancelled';
+    booking.cancelledAt = new Date().toISOString();
+    booking.cancelledBy = action === 'approve_cancel' ? 'guest request approved' : 'staff';
+    booking.previousStatus = undefined;
+  } else if (action === 'decline_cancel') {
+    need('cancel_requested');
+    // Put the booking back exactly where it was so the stay is not lost.
+    booking.status = ['pending', 'payment_submitted', 'confirmed'].includes(booking.previousStatus) ? booking.previousStatus : 'confirmed';
+    booking.cancelDeclinedAt = new Date().toISOString();
+    booking.previousStatus = undefined;
+    booking.cancelRequest = undefined;
+  }
   else if (action === 'checkin') {
     need('confirmed');
     const notReady = store.roomsFor(booking.roomNos).filter((r) => r.housekeeping !== 'ready');
