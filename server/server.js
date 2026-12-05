@@ -198,8 +198,15 @@ app.get('/api/availability', wrap(async (req, res) => {
   checkDates(checkIn, checkOut);
   const rooms = store.listRooms();
   const busy = store.busyRoomNos(checkIn, checkOut);
+  const occupied = new Set();
+  for (const walkin of store.walkinsBetween(checkIn, checkOut)) for (const roomNo of walkin.roomNos) occupied.add(roomNo);
   const advancePeriods = store.advancePeriodsBetween(checkIn, checkOut);
-  const out = rooms.map(({ housekeeping, _id, ...r }) => ({ ...r, available: !busy.has(r.roomNo) && housekeeping !== 'maintenance' }));
+  const out = rooms.map(({ housekeeping, _id, ...r }) => ({
+    ...r,
+    // A walk-in guest is already staying in the room, so the guest site must not offer it.
+    blockedBy: occupied.has(r.roomNo) ? 'walkin' : busy.has(r.roomNo) ? 'booking' : housekeeping === 'maintenance' ? 'maintenance' : null,
+    available: !busy.has(r.roomNo) && housekeeping !== 'maintenance',
+  }));
   const bungalows = BUNGALOWS.map((b) => ({ ...b, available: b.rooms.every((n) => out.find((r) => r.roomNo === n)?.available) }));
   res.json({
     rooms: out, bungalows, nights: nightsBetween(checkIn, checkOut),
@@ -246,7 +253,7 @@ app.post('/api/bookings', wrap(async (req, res) => {
   const advancePeriods = store.advancePeriodsBetween(b.checkIn, b.checkOut);
   const blocked = store.roomsFor(roomNos).filter((r) => r.housekeeping === 'maintenance').map((r) => r.roomNo);
   const taken = roomNos.filter((n) => busy.has(n) || blocked.includes(n));
-  if (taken.length) throw fail(409, `Sorry, room ${taken.join(', ')} was just booked for these dates. Please choose again.`);
+  if (taken.length) throw fail(409, `Sorry, room ${taken.join(', ')} is not available for these dates. Please choose again.`);
 
   const hotWater = !!b.hotWater;
   const total = perNight * nights + (hotWater ? HOT_WATER_PER_DAY * nights * roomNos.length : 0);
@@ -517,6 +524,9 @@ app.patch('/api/admin/bookings/:id', auth, wrap(async (req, res) => {
       && other.roomNos.some((roomNo) => booking.roomNos.includes(roomNo))
       && other.checkIn < booking.checkOut && other.checkOut > booking.checkIn);
     if (busy) throw fail(409, 'These rooms overlap another confirmed booking');
+    const walkinBusy = store.walkinsBetween(booking.checkIn, booking.checkOut)
+      .find((stay) => stay.roomNos.some((roomNo) => booking.roomNos.includes(roomNo)));
+    if (walkinBusy) throw fail(409, `Room ${walkinBusy.roomNos.join(', ')} is marked occupied by a walk-in guest for these dates`);
     booking.status = 'confirmed';
     booking.paidAmount = confirmedPaid;
   } else if (action === 'reject') { need('pending', 'payment_submitted'); booking.status = 'rejected'; }
@@ -556,10 +566,70 @@ app.patch('/api/admin/bookings/:id', auth, wrap(async (req, res) => {
 
 app.get('/api/admin/rooms', auth, wrap(async (req, res) => {
   const inHouse = store.listBookings().filter((b) => b.status === 'checked_in');
+  const now = today();
   res.json(store.listRooms().map((room) => ({
     ...room,
     occupant: inHouse.find((b) => b.roomNos.includes(room.roomNo)) || null,
+    walkIn: store.walkinForRoom(room.roomNo, now),
   })));
+}));
+
+// Walk-in guests pay at the desk with no booking, so staff mark the room taken for
+// the nights they stay and the guest site stops offering it.
+app.get('/api/admin/walkins', auth, wrap(async (req, res) => {
+  const stays = store.activeWalkins().sort((a, b) => (a.checkIn < b.checkIn ? -1 : a.checkIn > b.checkIn ? 1 : 0));
+  res.json(stays);
+}));
+
+app.post('/api/admin/walkins', auth, wrap(async (req, res) => {
+  const b = req.body || {};
+  const roomNos = (Array.isArray(b.roomNos) ? b.roomNos : [b.roomNo])
+    .map((roomNo) => String(roomNo || '').trim()).filter(Boolean);
+  if (!roomNos.length) throw fail(400, 'Choose the room the guest is taking');
+  const unknown = roomNos.filter((roomNo) => !store.roomsFor([roomNo]).length);
+  if (unknown.length) throw fail(400, `Unknown room ${unknown.join(', ')}`);
+  const checkIn = String(b.checkIn || today());
+  const nights = Number(b.nights);
+  const checkOut = b.checkOut ? String(b.checkOut) : addDays(checkIn, nights >= 1 && nights <= 92 ? nights : 1);
+  checkDates(checkIn, checkOut);
+  const busy = store.busyRoomNos(checkIn, checkOut);
+  const otherStays = store.walkinsBetween(checkIn, checkOut);
+  const taken = roomNos.filter((roomNo) => busy.has(roomNo) || otherStays.some((stay) => stay.roomNos.includes(roomNo)));
+  if (taken.length) throw fail(409, `Room ${taken.join(', ')} already has a guest for these dates`);
+  const walkin = store.createWalkin({
+    roomNos, checkIn, checkOut,
+    guestName: String(b.guestName || '').trim().slice(0, 80),
+    phone: String(b.phone || '').trim().slice(0, 30),
+    note: String(b.note || '').slice(0, 200),
+    createdBy: 'staff',
+  });
+  res.status(201).json(walkin);
+}));
+
+app.patch('/api/admin/walkins/:id', auth, wrap(async (req, res) => {
+  const walkin = store.findWalkinById(req.params.id);
+  if (!walkin) throw fail(404, 'Walk-in not found');
+  if (walkin.status !== 'active') throw fail(400, 'This walk-in stay is already finished');
+  const { action, checkOut, guestName, phone, note } = req.body || {};
+  if (action === 'end') {
+    const ended = store.endWalkin(walkin._id);
+    // The guest has left, so the room needs cleaning before it can be sold again.
+    store.setRoomsStatus(walkin.roomNos, 'dirty');
+    return res.json(ended);
+  }
+  if (action !== 'extend') throw fail(400, 'Unknown action');
+  const nextOut = checkOut ? String(checkOut) : walkin.checkOut;
+  checkDates(walkin.checkIn, nextOut);
+  const busy = store.busyRoomNos(walkin.checkIn, nextOut);
+  const clash = walkin.roomNos.filter((roomNo) => busy.has(roomNo));
+  if (clash.length) throw fail(409, `Room ${clash.join(', ')} is already booked for those dates`);
+  walkin.checkOut = nextOut;
+  if (typeof guestName === 'string') walkin.guestName = guestName.trim().slice(0, 80);
+  if (typeof phone === 'string') walkin.phone = phone.trim().slice(0, 30);
+  if (typeof note === 'string') walkin.note = note.slice(0, 200);
+  walkin.updatedAt = new Date().toISOString();
+  store.save();
+  res.json(walkin);
 }));
 app.patch('/api/admin/rooms/:roomNo', auth, wrap(async (req, res) => {
   if (!['ready', 'dirty', 'maintenance'].includes(req.body.housekeeping)) throw fail(400, 'Invalid status');
