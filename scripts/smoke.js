@@ -182,6 +182,48 @@ const json = async (method, url, body, token) => {
     const earlyConfirm = await json('PATCH', `/api/admin/bookings/${needsAdvance.body._id}`, { action: 'confirm' }, token);
     check('cannot confirm unpaid advance booking', earlyConfirm.status === 400, earlyConfirm.body);
 
+    console.log('cancellation lifecycle');
+    // Use advance-required dates so a real advance is paid and the forfeit rule is testable.
+    const cIn = day(10);
+    const cOut = day(11);
+    const cancelAvail = await json('GET', `/api/availability?checkIn=${cIn}&checkOut=${cOut}`);
+    const cancelRoom = cancelAvail.body.rooms.find((r) => r.available);
+    const toCancel = await json('POST', '/api/bookings', {
+      name: 'Cancel Guest', phone: '0771112233', email: 'cancel@example.com', address: 'Jaffna',
+      checkIn: cIn, checkOut: cOut, checkInTime: '14:00', checkOutTime: '11:00', people: 2,
+      items: [{ roomNo: cancelRoom.roomNo, type: 'single', ac: false }],
+    });
+    check('cancel-test booking created with advance', toCancel.status === 201 && toCancel.body.advance > 0, toCancel.body);
+    const cancelRef = toCancel.body.ref;
+    await json('POST', `/api/bookings/${cancelRef}/payment`, { phone: '0771112233', reference: 'SLIP-77', amount: toCancel.body.advance });
+    const confirmedForCancel = await json('PATCH', `/api/admin/bookings/${toCancel.body._id}`, { action: 'confirm', paidAmount: toCancel.body.advance }, token);
+    check('booking confirmed before cancellation', confirmedForCancel.body?.status === 'confirmed', confirmedForCancel.body);
+
+    const asked = await json('POST', `/api/bookings/${cancelRef}/cancel-request`, { phone: '0771112233', reason: 'Plans changed' });
+    check('guest can ask to cancel', asked.status === 200 && asked.body?.status === 'cancel_requested', asked.body);
+    const heldAvail = await json('GET', `/api/availability?checkIn=${cIn}&checkOut=${cOut}`);
+    check('room stays held while staff decide', heldAvail.body.rooms.find((r) => r.roomNo === cancelRoom.roomNo)?.available === false);
+    const cancelQueue = await json('GET', '/api/admin/bookings?filter=cancel', null, token);
+    check('request appears in cancel queue', cancelQueue.body?.some((b) => b.ref === cancelRef), cancelQueue.body);
+    check('summary counts cancel requests', (await json('GET', '/api/admin/summary', null, token)).body?.cancelRequests === 1);
+
+    const declined = await json('PATCH', `/api/admin/bookings/${toCancel.body._id}`, { action: 'decline_cancel' }, token);
+    check('staff can decline a cancellation', declined.body?.status === 'confirmed', declined.body);
+    const afterDecline = await json('GET', `/api/bookings/lookup?ref=${cancelRef}&phone=0771112233`);
+    check('guest sees booking restored after decline', afterDecline.body?.status === 'confirmed');
+
+    await json('POST', `/api/bookings/${cancelRef}/cancel-request`, { phone: '0771112233', reason: 'Still cannot come' });
+    const approvedCancel = await json('PATCH', `/api/admin/bookings/${toCancel.body._id}`, { action: 'approve_cancel' }, token);
+    check('staff approves cancellation', approvedCancel.body?.status === 'cancelled', approvedCancel.body);
+    check('paid advance is kept, not refunded', approvedCancel.body?.advanceForfeited === toCancel.body.advance && approvedCancel.body?.refundDue === 0, approvedCancel.body);
+    const afterCancel = await json('GET', `/api/bookings/lookup?ref=${cancelRef}&phone=0771112233`);
+    check('guest sees the cancellation', afterCancel.body?.status === 'cancelled');
+    const releasedAvail = await json('GET', `/api/availability?checkIn=${cIn}&checkOut=${cOut}`);
+    check('room released after cancellation', releasedAvail.body.rooms.find((r) => r.roomNo === cancelRoom.roomNo)?.available === true);
+
+    check('cancelled booking cannot be cancelled again', (await json('POST', `/api/bookings/${cancelRef}/cancel-request`, { phone: '0771112233' })).status === 400);
+    check('cancel request needs the booking phone', (await json('POST', `/api/bookings/${cancelRef}/cancel-request`, { phone: '0700000000' })).status === 404);
+
     console.log('assistant');
     const chat = await json('POST', '/api/chat', { messages: [{ role: 'user', content: 'What is the check-in time?' }] });
     check('assistant answers from hotel facts', chat.status === 200 && /22:00/.test(chat.body?.reply || ''), chat.body);
