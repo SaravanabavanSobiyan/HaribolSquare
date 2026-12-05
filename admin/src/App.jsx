@@ -33,6 +33,11 @@ function waSummary(b) {
   return `New booking request ${b.ref}\n${b.name}, ${b.phone}\n${stay}\n${b.checkIn} ${b.checkInTime} to ${b.checkOut} ${b.checkOutTime}\n${b.nights} night(s), ${b.people} people\nTotal ${rs(b.total)}${advance}`;
 }
 
+// Every alert goes to the hotel WhatsApp number 076 666 7484 (+94 76 666 7484).
+const ALERT_WA_NUMBER = '94766667484';
+const ALERT_WA_LABEL = '076 666 7484';
+const alertWaLink = (b) => `https://wa.me/${ALERT_WA_NUMBER}?text=${encodeURIComponent(waSummary(b))}`;
+
 const vapidKeyBytes = (key) => {
   const padding = '='.repeat((4 - (key.length % 4)) % 4);
   const base64 = (key + padding).replace(/-/g, '+').replace(/_/g, '/');
@@ -172,11 +177,12 @@ function Dashboard({ token, logout, canInstall, installApp }) {
   const [pushStatus, setPushStatus] = useState('checking');
   const [pushBusy, setPushBusy] = useState(false);
   const [pushMessage, setPushMessage] = useState('');
-  const [showWa, setShowWa] = useState(false);
+  const [newBooking, setNewBooking] = useState(null);
   const [testBusy, setTestBusy] = useState(false);
   const [testMessage, setTestMessage] = useState('');
   const [liveAlert, setLiveAlert] = useState('');
   const prevToApprove = useRef(null);
+  const seenRefs = useRef(null);
 
   const load = useCallback(async () => {
     try {
@@ -190,7 +196,14 @@ function Dashboard({ token, logout, canInstall, installApp }) {
       }
       prevToApprove.current = s.toApprove;
       setSum(s); setRooms(r);
-      if (bookings) setList(bookings);
+      if (bookings) {
+        if (seenRefs.current) {
+          const fresh = bookings.find((b) => !seenRefs.current.has(b.ref));
+          if (fresh) setNewBooking(fresh);
+        }
+        seenRefs.current = new Set(bookings.map((b) => b.ref));
+        setList(bookings);
+      }
       if (dates) setAdvanceDates(dates);
       setMsg('');
       setLastUpdated(new Date());
@@ -304,7 +317,6 @@ function Dashboard({ token, logout, canInstall, installApp }) {
     error: 'Retry phone alerts',
   };
   const pushUnavailable = ['checking', 'denied', 'unsupported'].includes(pushStatus);
-  const waState = notificationConfig?.whatsappConfigured ? `on (${notificationConfig.whatsappAlertTo || 'staff number'})` : '';
   const notificationHelp = pushStatus === 'not-configured'
     ? 'Phone alerts are not available on this server yet. They switch on after the next deployment.'
     : pushStatus === 'denied'
@@ -327,7 +339,7 @@ function Dashboard({ token, logout, canInstall, installApp }) {
       <section className="notification-tools" aria-label="Booking notifications">
         <div>
           <b>New booking alerts</b>
-          <span>This phone: {pushStatus === 'enabled' ? 'on' : pushStatus === 'off' ? 'off' : pushStatus.replace('-', ' ')}{waState ? ` · WhatsApp: ${waState}` : ''}</span>
+          <span>This phone: {pushStatus === 'enabled' ? 'on' : pushStatus === 'off' ? 'off' : pushStatus.replace('-', ' ')}</span>
           {notificationHelp && <small>{notificationHelp}</small>}
         </div>
         <div className="notif-actions">
@@ -336,9 +348,6 @@ function Dashboard({ token, logout, canInstall, installApp }) {
           </button>
           <button className="b line" onClick={sendTestAlert} disabled={testBusy || pushStatus === 'checking'}>
             {testBusy ? 'Sending…' : 'Send test alert'}
-          </button>
-          <button className="b line" onClick={() => setShowWa((v) => !v)} aria-expanded={showWa}>
-            {showWa ? 'Hide WhatsApp' : notificationConfig?.whatsappConfigured ? 'WhatsApp: on' : 'WhatsApp (optional)'}
           </button>
         </div>
       </section>
@@ -350,27 +359,15 @@ function Dashboard({ token, logout, canInstall, installApp }) {
           <button type="button" className="b line" onClick={() => setLiveAlert('')}>Dismiss</button>
         </p>
       )}
-      {showWa && (
-        <section className="notif-setup" aria-label="WhatsApp alert setup">
-          <h3>WhatsApp alerts</h3>
-          {notificationConfig?.whatsappConfigured ? (
-            <p>WhatsApp alerts are on. Every new request is sent to {notificationConfig.whatsappAlertTo}.</p>
-          ) : (
-            <>
-              <p><b>Nothing is missing here.</b> A new request already alerts this phone, and every request card has <b>Send on WhatsApp</b>, which opens WhatsApp with the full alert written out and ready to send — that works today with no account and no keys.</p>
-              <p className="muted">Sending from the app without a tap is optional and would need your own Meta WhatsApp Business account (free to create). Only if you want that, add these in <b>Settings → Environment variables</b> and redeploy:</p>
-              <details>
-                <summary>Show the optional Meta values</summary>
-                <ul>
-                  <li><code>WHATSAPP_ACCESS_TOKEN</code> — permanent token from your Meta app</li>
-                  <li><code>WHATSAPP_PHONE_NUMBER_ID</code> — the business number’s ID</li>
-                  <li><code>WHATSAPP_ALERT_TO</code> — staff number with country code, e.g. 94771234567</li>
-                  <li><code>WHATSAPP_BOOKING_TEMPLATE</code> — an approved template with 11 body variables</li>
-                </ul>
-              </details>
-            </>
-          )}
-        </section>
+      {newBooking && (
+        <div className="new-booking-alert" role="alert">
+          <div>
+            <b>New booking request {newBooking.ref}</b>
+            <span>{newBooking.name} · {newBooking.phone} · {newBooking.checkIn} · {rs(newBooking.total)}</span>
+          </div>
+          <a className="b green" href={alertWaLink(newBooking)} target="_blank" rel="noreferrer">WhatsApp alert to {ALERT_WA_LABEL}</a>
+          <button type="button" className="b line" onClick={() => setNewBooking(null)}>Dismiss</button>
+        </div>
       )}
       <div className="stats">
         <div><b>{sum?.toApprove ?? '-'}</b>to approve</div><div><b>{sum?.arrivals ?? '-'}</b>arriving today</div>
@@ -489,7 +486,7 @@ function Card({ b, act }) {
           <input type="number" value={paid} onChange={(e) => setPaid(e.target.value)} aria-label="Total paid" />
           <button className="b line" onClick={() => act(b, 'payment', { paidAmount: Number(paid) })}>Update paid amount</button>
         </>}
-        <a className="b line" href={'https://wa.me/?text=' + encodeURIComponent(waSummary(b))} target="_blank" rel="noreferrer">Send on WhatsApp</a>
+        <a className="b line" href={alertWaLink(b)} target="_blank" rel="noreferrer">WhatsApp {ALERT_WA_LABEL}</a>
         <input className="noteinp" placeholder="Staff note" value={note} onChange={(e) => setNote(e.target.value)} onBlur={() => note !== (b.staffNote || '') && act(b, null, { staffNote: note })} />
       </div>
     </article>
