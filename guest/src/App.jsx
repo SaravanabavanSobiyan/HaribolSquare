@@ -720,6 +720,18 @@ function Summary({ b, info, onChange, onNew }) {
   const [cancelling, setCancelling] = useState(false);
   const [cancelMsg, setCancelMsg] = useState('');
   const bank = info.hotel.bank;
+  const onChangeRef = useRef(onChange);
+  useEffect(() => { onChangeRef.current = onChange; }, [onChange]);
+  // Keep an open booking current, so an approval by staff shows here without a reload.
+  useEffect(() => {
+    if (!b.ref || !b._phone) return undefined;
+    const timer = setInterval(() => {
+      api(`/api/bookings/lookup?ref=${encodeURIComponent(b.ref)}&phone=${encodeURIComponent(b._phone)}`)
+        .then((nb) => onChangeRef.current({ ...nb, _phone: b._phone }))
+        .catch(() => {});
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [b.ref, b._phone]);
   async function cancelStay() {
     const paid = Number(b.paidAmount || 0);
     const warn = paid > 0
@@ -809,6 +821,7 @@ function MyBookings({ version, onOpen }) {
   const [reasons, setReasons] = useState({});
   const [add, setAdd] = useState({ ref: '', phone: '' });
   const [addErr, setAddErr] = useState('');
+  const [finding, setFinding] = useState(false);
 
   useEffect(() => { setMine(readMine()); }, [version]);
 
@@ -829,8 +842,15 @@ function MyBookings({ version, onOpen }) {
   // Keep the status current, so an approval by staff shows up without a reload.
   useEffect(() => {
     if (!mine.length) return undefined;
-    const timer = setInterval(() => load(mine), 20000);
-    return () => clearInterval(timer);
+    const timer = setInterval(() => load(mine), 15000);
+    const refresh = () => load(mine);
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+    };
   }, [mine, load]);
 
   async function askCancel(row) {
@@ -848,13 +868,21 @@ function MyBookings({ version, onOpen }) {
   }
 
   async function find(e) {
-    e.preventDefault(); setAddErr('');
+    e.preventDefault(); setAddErr(''); setFinding(true);
     try {
-      const b = await api(`/api/bookings/lookup?ref=${encodeURIComponent(add.ref)}&phone=${encodeURIComponent(add.phone)}`);
-      setMine(rememberMine({ ref: b.ref, phone: add.phone }));
-      setRows((prev) => [{ ...b, _phone: add.phone }, ...prev.filter((x) => x.ref !== b.ref)]);
-      setAdd({ ref: '', phone: '' });
-    } catch (e2) { setAddErr(e2.message); }
+      const d = await api(`/api/bookings/find?phone=${encodeURIComponent(add.phone)}&ref=${encodeURIComponent(add.ref)}`);
+      const list = d.bookings || [];
+      if (!list.length) {
+        setAddErr(`No booking found for ${add.phone}. Check the number you booked with, or call 076 666 7484.`);
+        return;
+      }
+      let saved = readMine();
+      list.forEach((b) => { saved = [...saved.filter((x) => x.ref !== b.ref), { ref: b.ref, phone: add.phone }]; });
+      writeMine(saved);
+      setMine(readMine());
+      setRows(list.map((b) => ({ ...b, _phone: add.phone })));
+      setAdd({ ref: '', phone: add.phone });
+    } catch (e2) { setAddErr(e2.message); } finally { setFinding(false); }
   }
 
   function forget(ref) {
@@ -868,15 +896,18 @@ function MyBookings({ version, onOpen }) {
       <p className="muted">Bookings made on this device stay here with their live status — no login needed. When our staff approve or cancel a booking, it updates here.</p>
       {err && <p className="err" role="alert">{err}</p>}
       {loading && !rows.length && <p className="muted">Checking your bookings…</p>}
-      {!loading && !rows.length && <p className="muted">No booking is saved on this device yet.</p>}
+      {!loading && !rows.length && <p className="muted">No booking is saved on this device yet. Use “Find my booking” below with the phone number you booked with.</p>}}
       {rows.map((b) => (
         <article key={b.ref} className={'mybooking s-' + b.status}>
           <header>
             <b>{b.ref}</b>
             <span className={'status s-' + b.status}>{b.status === 'pending' && b.advanceRequired ? 'Waiting for advance payment' : STATUS[b.status]}</span>
           </header>
-          <p>{fmt(b.checkIn)} – {fmt(b.checkOut)}, {b.nights} night{b.nights > 1 ? 's' : ''} · {b.bungalow ? `Bungalow ${b.bungalow.code}, rooms ` : 'Rooms '}{b.roomNos.join(', ')}</p>
-          <p>Total {rs(b.total)}{b.paidAmount > 0 ? `, paid ${rs(b.paidAmount)}` : ''}</p>
+          <p className="who"><b>{b.name}</b> · {b.phone}</p>
+          <p>{fmt(b.checkIn)} {b.checkInTime} – {fmt(b.checkOut)} {b.checkOutTime}, {b.nights} night{b.nights > 1 ? 's' : ''}</p>
+          <p>{b.bungalow ? `Bungalow ${b.bungalow.code}, rooms ` : 'Rooms '}{b.roomNos.join(', ')}{b.hotWater ? ' · hot water' : ''}</p>
+          <p>Total {rs(b.total)}{b.paidAmount > 0 ? ` · paid ${rs(b.paidAmount)} · balance ${rs(Math.max(0, b.total - b.paidAmount))}` : ''}</p>
+          {b.payment?.reference && <p className="muted">Payment reference {b.payment.reference}</p>}
           {b.status === 'cancel_requested' && (
             <p className="muted">Your cancellation is with our staff. {b.paidAmount > 0 ? `The advance of ${rs(b.paidAmount)} is not refundable.` : 'No advance was paid.'}</p>
           )}
@@ -896,14 +927,15 @@ function MyBookings({ version, onOpen }) {
           </div>
         </article>
       ))}
-      <form className="track" onSubmit={find}>
-        <h4>Booked on another phone?</h4>
+      <form className="track find-booking" onSubmit={find}>
+        <h4>Find my booking</h4>
+        <p className="muted">Enter the phone number you booked with — it works on any phone or browser, and your reference is optional.</p>
         <div className="row">
-          <input required placeholder="Reference e.g. HB-AB12CD" value={add.ref} onChange={(e) => setAdd({ ...add, ref: e.target.value })} />
-          <input required type="tel" placeholder="Phone number used" value={add.phone} onChange={(e) => setAdd({ ...add, phone: e.target.value })} />
-          <button className="btn dark">Add booking</button>
+          <input required type="tel" inputMode="tel" placeholder="Phone number, e.g. 0771234567" value={add.phone} onChange={(e) => setAdd({ ...add, phone: e.target.value })} aria-label="Phone number you booked with" />
+          <input placeholder="Reference (optional) HB-AB12CD" value={add.ref} onChange={(e) => setAdd({ ...add, ref: e.target.value })} aria-label="Booking reference, optional" />
+          <button className="btn dark" disabled={finding}>{finding ? 'Searching…' : 'Show my bookings'}</button>
         </div>
-        {addErr && <p className="err">{addErr}</p>}
+        {addErr && <p className="err" role="alert">{addErr}</p>}
       </form>
     </section>
   );
