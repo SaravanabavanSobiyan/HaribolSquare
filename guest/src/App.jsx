@@ -630,7 +630,7 @@ function Booking({ info }) {
                         <div className="rooms">
                           {data.rooms.map((r) => (
                             <article key={r.roomNo} className={'room' + (r.available ? '' : ' off') + (sel[r.roomNo] ? ' picked' : '')}>
-                              <header><h3>Room {r.roomNo}</h3><span className={'tag ' + (r.available ? 'ok' : 'no')}>{r.available ? 'Available' : 'Booked'}</span></header>
+                              <header><h3>Room {r.roomNo}</h3><span className={'tag ' + (r.available ? 'ok' : 'no')}>{r.available ? 'Available' : r.blockedBy === 'walkin' ? 'Occupied' : 'Booked'}</span></header>
                               <p className="beds">{r.bungalow && <b>{r.bungalow}. </b>}{r.beds}</p>
                               {r.available && (
                                 <div className="opts">
