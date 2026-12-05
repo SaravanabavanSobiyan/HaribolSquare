@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 const API = import.meta.env.VITE_API_URL || '';
 const BASE = import.meta.env.BASE_URL || '/';
@@ -7,6 +7,32 @@ const fmt = (d) => new Date(d + 'T00:00:00').toLocaleDateString('en-GB', { day: 
 const fmtFull = (d) => new Date(d + 'T00:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
 const addDays = (d, n) => new Date(Date.parse(d) + n * 864e5).toISOString().slice(0, 10);
 const LABEL = { pending: 'Pending approval', payment_submitted: 'Payment to check', confirmed: 'Confirmed', checked_in: 'Checked in', checked_out: 'Checked out', rejected: 'Rejected', cancelled: 'Cancelled' };
+function beep() {
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return;
+    const ctx = new Ctx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.value = 880;
+    gain.gain.value = 0.06;
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    setTimeout(() => { osc.stop(); ctx.close(); }, 220);
+  } catch { /* sound is optional */ }
+}
+
+// Credential-free fallback: open WhatsApp with the full alert ready to forward.
+function waSummary(b) {
+  const stay = b.bungalow
+    ? `Bungalow ${b.bungalow.code}, rooms ${b.roomNos.join(', ')}`
+    : b.items.map((i) => `Room ${i.roomNo}`).join(', ');
+  const advance = b.advanceRequired ? `\nAdvance required ${rs(b.advance)}` : '';
+  return `New booking request ${b.ref}\n${b.name}, ${b.phone}\n${stay}\n${b.checkIn} ${b.checkInTime} to ${b.checkOut} ${b.checkOutTime}\n${b.nights} night(s), ${b.people} people\nTotal ${rs(b.total)}${advance}`;
+}
+
 const vapidKeyBytes = (key) => {
   const padding = '='.repeat((4 - (key.length % 4)) % 4);
   const base64 = (key + padding).replace(/-/g, '+').replace(/_/g, '/');
@@ -112,12 +138,23 @@ function Dashboard({ token, logout, canInstall, installApp }) {
   const [pushStatus, setPushStatus] = useState('checking');
   const [pushBusy, setPushBusy] = useState(false);
   const [pushMessage, setPushMessage] = useState('');
+  const [showWa, setShowWa] = useState(false);
+  const [testBusy, setTestBusy] = useState(false);
+  const [testMessage, setTestMessage] = useState('');
+  const [liveAlert, setLiveAlert] = useState('');
+  const prevToApprove = useRef(null);
 
   const load = useCallback(async () => {
     try {
       const [s, r] = await Promise.all([api('/api/admin/summary'), api('/api/admin/rooms')]);
       const bookings = !['rooms', 'busyDates'].includes(tab) ? await api('/api/admin/bookings?filter=' + tab) : null;
       const dates = tab === 'busyDates' ? await api('/api/admin/advance-dates') : null;
+      if (prevToApprove.current !== null && s.toApprove > prevToApprove.current) {
+        const added = s.toApprove - prevToApprove.current;
+        setLiveAlert(added === 1 ? 'A new booking request just arrived — open “To approve”.' : `${added} new booking requests just arrived — open “To approve”.`);
+        beep();
+      }
+      prevToApprove.current = s.toApprove;
       setSum(s); setRooms(r);
       if (bookings) setList(bookings);
       if (dates) setAdvanceDates(dates);
@@ -199,6 +236,18 @@ function Dashboard({ token, logout, canInstall, installApp }) {
     } finally { setPushBusy(false); }
   }
 
+  async function sendTestAlert() {
+    setTestBusy(true);
+    setTestMessage('');
+    try {
+      const result = await api('/api/admin/notifications/test', 'POST', {});
+      const parts = [];
+      if (result.push) parts.push(`Phone: ${result.push.ok ? 'test sent' : result.push.message}`);
+      if (result.whatsapp) parts.push(`WhatsApp: ${result.whatsapp.ok ? 'test sent' : result.whatsapp.message}`);
+      setTestMessage(parts.join(' · '));
+    } catch (e) { setTestMessage(e.message); } finally { setTestBusy(false); }
+  }
+
   async function act(b, action, extra = {}) {
     if (['reject', 'cancel'].includes(action) && !confirm(`${action === 'reject' ? 'Reject' : 'Cancel'} booking ${b.ref}?`)) return;
     try { await api('/api/admin/bookings/' + b._id, 'PATCH', { action, ...extra }); setMsg(''); load(); } catch (e) { setMsg(e.message); }
@@ -215,15 +264,18 @@ function Dashboard({ token, logout, canInstall, installApp }) {
     unsupported: 'Phone alerts unavailable',
     error: 'Retry phone alerts',
   };
-  const pushUnavailable = ['checking', 'not-configured', 'denied', 'unsupported'].includes(pushStatus);
+  const pushUnavailable = ['checking', 'denied', 'unsupported'].includes(pushStatus);
+  const waState = notificationConfig
+    ? notificationConfig.whatsappConfigured ? `on (${notificationConfig.whatsappAlertTo || 'staff number'})` : 'not set up'
+    : 'checking…';
   const notificationHelp = pushStatus === 'not-configured'
-    ? 'Add VAPID keys to the API environment to enable phone alerts.'
+    ? 'Phone alerts are not available on this server. Enable them again after the next deployment.'
     : pushStatus === 'denied'
       ? 'Allow notifications in this phone’s browser settings.'
       : pushStatus === 'unsupported'
         ? 'Install/open the staff app in a browser that supports notifications over HTTPS.'
         : notificationConfig && !notificationConfig.whatsappConfigured
-          ? 'WhatsApp alerts need Meta Cloud API credentials and an approved message template.'
+          ? 'Phone alerts work now. WhatsApp alerts need your own Meta Cloud API account — open WhatsApp setup for the exact steps.'
           : '';
   return (
     <div className="app">
@@ -236,14 +288,49 @@ function Dashboard({ token, logout, canInstall, installApp }) {
       <section className="notification-tools" aria-label="Booking notifications">
         <div>
           <b>New booking alerts</b>
-          <span>WhatsApp: {notificationConfig ? notificationConfig.whatsappConfigured ? 'configured' : 'setup required' : 'checking…'} · This phone: {pushStatus === 'enabled' ? 'on' : pushStatus === 'off' ? 'off' : pushStatus.replace('-', ' ')}</span>
+          <span>This phone: {pushStatus === 'enabled' ? 'on' : pushStatus === 'off' ? 'off' : pushStatus.replace('-', ' ')} · WhatsApp: {waState}</span>
           {notificationHelp && <small>{notificationHelp}</small>}
         </div>
-        <button className={'b ' + (pushStatus === 'enabled' ? 'green' : 'line')} onClick={pushStatus === 'enabled' ? disablePhoneAlerts : enablePhoneAlerts} disabled={pushBusy || pushUnavailable}>
-          {pushBusy ? 'Saving…' : pushLabels[pushStatus] || 'Enable phone alerts'}
-        </button>
+        <div className="notif-actions">
+          <button className={'b ' + (pushStatus === 'enabled' ? 'green' : 'line')} onClick={pushStatus === 'enabled' ? disablePhoneAlerts : enablePhoneAlerts} disabled={pushBusy || pushUnavailable}>
+            {pushBusy ? 'Saving…' : pushLabels[pushStatus] || 'Enable phone alerts'}
+          </button>
+          <button className="b line" onClick={sendTestAlert} disabled={testBusy || pushStatus === 'checking'}>
+            {testBusy ? 'Sending…' : 'Send test alert'}
+          </button>
+          <button className="b line" onClick={() => setShowWa((v) => !v)} aria-expanded={showWa}>
+            {showWa ? 'Hide WhatsApp setup' : 'WhatsApp setup'}
+          </button>
+        </div>
       </section>
       {pushMessage && <p className={pushStatus === 'enabled' || pushStatus === 'off' ? 'notification-message' : 'err'} role="status">{pushMessage}</p>}
+      {testMessage && <p className="notification-message" role="status">{testMessage}</p>}
+      {liveAlert && (
+        <p className="notification-message live-alert" role="status">
+          {liveAlert}
+          <button type="button" className="b line" onClick={() => setLiveAlert('')}>Dismiss</button>
+        </p>
+      )}
+      {showWa && (
+        <section className="notif-setup" aria-label="WhatsApp alert setup">
+          <h3>WhatsApp alerts</h3>
+          {notificationConfig?.whatsappConfigured ? (
+            <p>WhatsApp alerts are on. Every new request is sent to {notificationConfig.whatsappAlertTo}.</p>
+          ) : (
+            <>
+              <p>WhatsApp messages can only be sent from your own Meta WhatsApp Business account. Add these names in <b>Settings → Environment variables</b>, then redeploy:</p>
+              <ul>
+                <li><code>WHATSAPP_ACCESS_TOKEN</code> — permanent token from your Meta app</li>
+                <li><code>WHATSAPP_PHONE_NUMBER_ID</code> — the business number’s ID</li>
+                <li><code>WHATSAPP_ALERT_TO</code> — staff number with country code, e.g. 94771234567</li>
+                <li><code>WHATSAPP_BOOKING_TEMPLATE</code> — an approved template with 11 body variables</li>
+              </ul>
+              {notificationConfig?.whatsappMissing?.length > 0 && <p className="muted">Still missing: {notificationConfig.whatsappMissing.join(', ')}</p>}
+              <p className="muted">Until then, phone alerts above still work, and <b>Send on WhatsApp</b> on any request opens WhatsApp with the full alert ready to forward.</p>
+            </>
+          )}
+        </section>
+      )}
       <div className="stats">
         <div><b>{sum?.toApprove ?? '-'}</b>to approve</div><div><b>{sum?.arrivals ?? '-'}</b>arriving today</div>
         <div><b>{sum?.departures ?? '-'}</b>due to leave</div><div><b>{sum?.inHouse ?? '-'}</b>in house</div><div><b>{sum?.dirty ?? '-'}</b>to clean</div>
@@ -361,6 +448,7 @@ function Card({ b, act }) {
           <input type="number" value={paid} onChange={(e) => setPaid(e.target.value)} aria-label="Total paid" />
           <button className="b line" onClick={() => act(b, 'payment', { paidAmount: Number(paid) })}>Update paid amount</button>
         </>}
+        <a className="b line" href={'https://wa.me/?text=' + encodeURIComponent(waSummary(b))} target="_blank" rel="noreferrer">Send on WhatsApp</a>
         <input className="noteinp" placeholder="Staff note" value={note} onChange={(e) => setNote(e.target.value)} onBlur={() => note !== (b.staffNote || '') && act(b, null, { staffNote: note })} />
       </div>
     </article>
